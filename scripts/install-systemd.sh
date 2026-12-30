@@ -9,12 +9,17 @@
 # 불가하므로(WAN-174) 수집·페이퍼 러너를 서버에서 돌린다.
 #
 # 사용 (저장소 루트가 서버에 clone 돼 있고 `uv sync` 를 마친 상태에서):
-#   ./scripts/install-systemd.sh                 # 넷 다(수집기 + 러너 + 대시보드 + 무결성 타이머)
+#   ./scripts/install-systemd.sh                 # 전부(수집기 + 러너 + 대시보드 + 점검·워치·주간 백업 타이머)
 #   ./scripts/install-systemd.sh collector       # 수집기만
 #   ./scripts/install-systemd.sh live            # 러너만
 #   ./scripts/install-systemd.sh dashboard       # 대시보드만
 #   ./scripts/install-systemd.sh doctor          # DB 점검 타이머 두 쌍(전수 + 싼 점검)
 #   ./scripts/install-systemd.sh watch           # 운영 상태 워치 타이머(러너·수집 정지 경보)
+#   ./scripts/install-systemd.sh backup          # 주간 DB 백업 타이머(기본 일요일 04:02 KST)
+#
+# 주간 백업은 수집기·러너를 몇 분 멈췄다가 스스로 다시 켠다(런북 §4c-1). 설치만으로는 백업이
+# 돌지 않는다. 요일·시각은 ALPHABLOCK_BACKUP_SCHEDULE(systemd 달력 표기)로 바꾼다. 예:
+#   ALPHABLOCK_BACKUP_SCHEDULE='Sat *-*-* 04:02:00 Asia/Seoul' ./scripts/install-systemd.sh backup
 #
 # 🚨 워치(WAN-344)를 빼먹지 말 것 — 수집기와 러너는 별개 프로세스라 **러너만 죽으면**
 # 봉은 계속 신선하고 대시보드도 정상으로 보인다. doctor 는 DB 무결성만 보지 러너 생존을
@@ -64,6 +69,8 @@ DOCTOR_LIGHT_INTERVAL="${ALPHABLOCK_DOCTOR_LIGHT_INTERVAL:-1h}"
 # health_watch_interval_seconds(600초)와 같은 10분이다. 실측 정지 공백이 11·34·41분이라
 # 이보다 크게 잡으면 그만큼 늦게 안다.
 WATCH_INTERVAL="${ALPHABLOCK_WATCH_INTERVAL:-10min}"
+# 주간 DB 백업. 04:00 봉 마감 평가가 끝난 뒤 멈추고 04:15 마감 전에 다시 켜진다(유닛 주석).
+BACKUP_SCHEDULE="${ALPHABLOCK_BACKUP_SCHEDULE:-Sun *-*-* 04:02:00 Asia/Seoul}"
 RUN_USER="$(id -un)"
 
 # uv 실행 파일 절대 경로(systemd 는 셸 PATH 를 물려받지 않는다).
@@ -118,6 +125,7 @@ render_unit() {
         -e "s|__DOCTOR_INTERVAL__|${DOCTOR_INTERVAL}|g" \
         -e "s|__DOCTOR_LIGHT_INTERVAL__|${DOCTOR_LIGHT_INTERVAL}|g" \
         -e "s|__WATCH_INTERVAL__|${WATCH_INTERVAL}|g" \
+        -e "s|__BACKUP_SCHEDULE__|${BACKUP_SCHEDULE}|g" \
         "$template" > "$out"
 }
 
@@ -155,6 +163,20 @@ install_watch() {
     install_timer_pair alphablock-watch "$WATCH_INTERVAL" watch
 }
 
+# 주간 DB 백업: oneshot + 타이머 한 쌍. 틀린 달력 표기는 유닛을 쓰기 전에 거른다 — 그대로
+# 설치하면 타이머가 영영 안 울리는데 설치는 성공한 것처럼 보인다.
+install_backup() {
+    if ! systemd-analyze calendar "$BACKUP_SCHEDULE" >/dev/null; then
+        echo "❌ ALPHABLOCK_BACKUP_SCHEDULE 을 읽을 수 없습니다: $BACKUP_SCHEDULE" >&2
+        exit 1
+    fi
+    if ! command -v sqlite3 >/dev/null; then
+        echo "❌ sqlite3 가 없습니다(백업에 필요). 먼저: sudo apt install -y sqlite3" >&2
+        exit 1
+    fi
+    install_timer_pair alphablock-backup "$BACKUP_SCHEDULE" backup
+}
+
 TARGET="${1:-all}"
 case "$TARGET" in
     collector)
@@ -172,22 +194,26 @@ case "$TARGET" in
     watch)
         install_watch
         ;;
+    backup)
+        install_backup
+        ;;
     all)
         install_one collector
         install_one live
         install_one dashboard
         install_doctor
         install_watch
+        install_backup
         ;;
     *)
-        echo "사용법: $0 [collector|live|dashboard|doctor|watch|all]" >&2
+        echo "사용법: $0 [collector|live|dashboard|doctor|watch|backup|all]" >&2
         exit 1
         ;;
 esac
 
 echo
 echo "상태 확인: systemctl status alphablock-collector alphablock-live alphablock-dashboard"
-echo "타이머 확인: systemctl list-timers 'alphablock-*'   (doctor 두 쌍 = WAN-185/318 · 워치 = WAN-344)"
+echo "타이머 확인: systemctl list-timers 'alphablock-*'   (doctor 두 쌍 = WAN-185/318 · 워치 = WAN-344 · 주간 백업)"
 echo "수집 확인: uv run -- alphablock status   (웹소켓이 1분봉을 받는지 = WAN-174 완료 기준)"
 echo
 echo "🚨 워치를 등록했으면 경보가 실제로 **도착하는지** 1회 확인하세요(WAN-344 §4-4):"

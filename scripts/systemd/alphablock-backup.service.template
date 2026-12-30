@@ -1,0 +1,49 @@
+# AlphaBlock 주간 DB 백업 oneshot (사용자 결정 2026-12-30, 백업 규칙 = WAN-318 §4).
+#
+# scripts/install-systemd.sh 가 __PLACEHOLDER__ 를 치환해
+# /etc/systemd/system/alphablock-backup.service 로 설치한다. 부팅 시 자동 시작하지
+# 않는다 — 짝인 alphablock-backup.timer 가 주 1회 트리거한다. 단계별 설명은
+# scripts/weekly-db-backup.sh 머리말에 있다.
+#
+# 🚨 서비스를 되살리는 일을 ExecStopPost 에 둔 이유: systemd 는 이 줄들을 ExecStart 가
+# 실패하든, 시간을 넘기든, SIGKILL(메모리 부족)로 죽든, 사람이 stop 하든 **반드시** 돌린다.
+# 셸 trap 은 SIGKILL 을 못 잡는다. 정상 경로에서는 ExecStart 쪽 resume-* 가 이미 켜 두었으므로
+# 여기서는 아무 일도 하지 않는다. 서버가 통째로 꺼지면 enable 된 유닛들이 부팅 때 올라온다.
+#
+# `+` 가 붙은 줄만 root 로 돈다(systemctl stop/start 에 필요). 나머지는 __RUN_USER__ 라서
+# 백업 파일과 DB 의 -wal/-shm 소유자가 바뀌지 않는다.
+#
+# ⚠️ SuccessExitStatus 를 넣지 않는다 — 백업 실패와 텔레그램 전송 실패가 `systemctl --failed`
+# 에 남아야 한다(doctor·watch 와 같은 이유).
+
+[Unit]
+Description=AlphaBlock weekly verified DB backup (stops and resumes collector and runner)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=__RUN_USER__
+WorkingDirectory=__WORKDIR__
+Environment=PATH=__PATH__
+RuntimeDirectory=alphablock-backup
+
+ExecStart=__WORKDIR__/scripts/weekly-db-backup.sh preflight
+ExecStart=+__WORKDIR__/scripts/weekly-db-backup.sh pause
+ExecStart=__WORKDIR__/scripts/weekly-db-backup.sh copy
+ExecStart=+__WORKDIR__/scripts/weekly-db-backup.sh resume-core
+ExecStart=-__WORKDIR__/scripts/weekly-db-backup.sh settle
+ExecStart=+__WORKDIR__/scripts/weekly-db-backup.sh resume-timers
+ExecStart=__WORKDIR__/scripts/weekly-db-backup.sh finish
+
+ExecStopPost=+-__WORKDIR__/scripts/weekly-db-backup.sh resume-core
+ExecStopPost=-__WORKDIR__/scripts/weekly-db-backup.sh settle
+ExecStopPost=+-__WORKDIR__/scripts/weekly-db-backup.sh resume-timers
+ExecStopPost=__UV_BIN__ run -- python -m scripts.weekly_backup_report report
+
+# 복사는 스크립트가 30분에서 끊는다. 이 값은 서비스가 다시 켜진 뒤의 quick_check 몫이다.
+TimeoutStartSec=3h
+TimeoutStopSec=10min
+
+StandardOutput=append:__LOG_DIR__/backup.log
+StandardError=append:__LOG_DIR__/backup.log

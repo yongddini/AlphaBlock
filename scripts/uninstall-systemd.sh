@@ -7,12 +7,13 @@
 # scripts/uninstall-daemons.sh.
 #
 # 사용:
-#   ./scripts/uninstall-systemd.sh               # 넷 다
+#   ./scripts/uninstall-systemd.sh               # 전부
 #   ./scripts/uninstall-systemd.sh collector     # 수집기만
 #   ./scripts/uninstall-systemd.sh live          # 러너만
 #   ./scripts/uninstall-systemd.sh dashboard     # 대시보드만
 #   ./scripts/uninstall-systemd.sh doctor        # DB 점검 타이머 두 쌍(전수 + 싼 점검)
 #   ./scripts/uninstall-systemd.sh watch         # 운영 상태 워치 타이머(WAN-344)
+#   ./scripts/uninstall-systemd.sh backup        # 주간 DB 백업 타이머(백업 파일은 남긴다)
 #
 # ⚠️ 워치를 지우면 **러너 정지를 알 장치가 하나도 남지 않는다**(수집기와 러너는 별개
 # 프로세스라 러너만 죽으면 봉은 계속 신선하다 — WAN-344).
@@ -62,6 +63,11 @@ uninstall_watch() {
     uninstall_timer_pair alphablock-watch
 }
 
+# 주간 DB 백업 해제. 이미 떠 둔 백업 파일(data/*.bak-weekly-*)은 지우지 않는다.
+uninstall_backup() {
+    uninstall_timer_pair alphablock-backup
+}
+
 TARGET="${1:-all}"
 case "$TARGET" in
     collector)
@@ -79,15 +85,19 @@ case "$TARGET" in
     watch)
         uninstall_watch
         ;;
+    backup)
+        uninstall_backup
+        ;;
     all)
         uninstall_one collector
         uninstall_one live
         uninstall_one dashboard
         uninstall_doctor
         uninstall_watch
+        uninstall_backup
         ;;
     *)
-        echo "사용법: $0 [collector|live|dashboard|doctor|watch|all]" >&2
+        echo "사용법: $0 [collector|live|dashboard|doctor|watch|backup|all]" >&2
         exit 1
         ;;
 esac

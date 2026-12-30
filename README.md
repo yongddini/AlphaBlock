@@ -917,12 +917,13 @@ uv run alphablock status                                     # 상태 요약
 
 ```bash
 ./scripts/setup-server.sh               # 서버 1회 셋업(스왑 2GB + uv + 의존성)
-./scripts/install-systemd.sh            # 다섯 다 설치·시작(부팅 시 자동 시작 포함)
+./scripts/install-systemd.sh            # 전부 설치·시작(부팅 시 자동 시작 포함)
 ./scripts/uninstall-systemd.sh          # 해제(로그는 남김)
 ```
 
-설치되는 유닛: 서비스 셋(`collector`·`live`·`dashboard`) + 타이머 셋
-(`doctor` 전수 1d · `doctor-light` 1h · **`watch` 10분** = 러너 정지 경보, WAN-344).
+설치되는 유닛: 서비스 셋(`collector`·`live`·`dashboard`) + 타이머 넷
+(`doctor` 전수 1d · `doctor-light` 1h · **`watch` 10분** = 러너 정지 경보, WAN-344 ·
+`backup` 매주 일요일 04:02 KST = 검증된 DB 백업, 런북 §4c-1).
 🚨 **`watch` 를 빼지 말 것** — 수집기와 러너는 별개 프로세스라 **러너만 죽으면** 봉은 계속
 신선하고 대시보드도 정상으로 보인다. doctor 는 DB 무결성만 보지 러너 생존을 안 본다.
 
