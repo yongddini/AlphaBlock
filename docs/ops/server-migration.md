@@ -114,8 +114,8 @@ scp data/ohlcv.db <서버>:~/AlphaBlock/data/ohlcv.db
 
 ```bash
 cd ~/AlphaBlock
-./scripts/install-systemd.sh            # 수집기 + 러너 + 대시보드 + DB 점검 타이머 두 쌍 + 상태 워치
-# 또는 개별: ./scripts/install-systemd.sh collector|live|dashboard|doctor|watch
+./scripts/install-systemd.sh            # 수집기 + 러너 + 대시보드 + DB 점검 타이머 두 쌍 + 상태 워치 + 주간 백업
+# 또는 개별: ./scripts/install-systemd.sh collector|live|dashboard|doctor|watch|backup
 ```
 
 systemd 시스템 서비스로 등록되어 **부팅 시 자동 시작 + 크래시 시 10초 후 자동 재시작**된다
@@ -264,6 +264,39 @@ sudo systemctl start alphablock-live alphablock-collector \
 - 더 깊게 보려면 `--quick-check`(수 GB 면 수 분~수십 분).
 - 러너·수집기·doctor 가 돌고 있으면 **거부**한다(경합이 사고 원인이었다) — 정말 필요하면
   `--allow-running`.
+
+### 4c-1. 주간 자동 백업 (사용자 결정 2026-12-30 「일주일에 한 번 새벽」)
+
+`alphablock-backup.timer` 가 **매주 일요일 04:02 KST** 에 위 절차를 사람 대신 돌린다.
+사본은 하나만 둔다: `data/ohlcv.db.bak-weekly-<타임스탬프>`.
+
+```bash
+# 설치 — 유닛만 등록한다. 이때 백업이 돌거나 서비스가 멈추지 않는다.
+cd ~/AlphaBlock && git pull --ff-only && ./scripts/install-systemd.sh backup
+
+# 확인
+systemctl list-timers alphablock-backup.timer --no-pager
+
+# (선택) 지금 한 번 돌려 보기 — 수집기·러너가 몇 분 멈춘다. 15분봉 마감 1~2분 뒤가 좋다.
+sudo systemctl start alphablock-backup.service
+tail -30 logs/backup.log
+```
+
+순서는 이렇다: 빈 공간 확인 → 수집기·러너·점검 타이머 정지 → `db-backup.sh` →
+**수집기·러너 켜기** → 따라잡을 때까지 최대 5분 기다렸다가 워치·doctor 타이머 켜기 →
+새 사본에 `quick_check` → **통과하면** 지난 주간 백업 삭제 → 텔레그램으로 결과 전송.
+
+- 🚨 **실패해도 서비스는 다시 켜진다.** 다시 켜는 단계가 `ExecStopPost` 에도 있어 실패·시간
+  초과·강제 종료 뒤에도 돈다. 멈추기 전에 돌던 유닛만 켠다(일부러 꺼 둔 것은 그대로).
+- 🚨 **옛 사본은 새 사본이 `quick_check` 까지 통과한 뒤에만 지운다.** 원본이 깨져 있으면 그
+  사본도 크기·스키마는 멀쩡해서 `db-backup.sh` 의 기본 검증을 통과한다. 사본이 하나뿐이라 그때
+  옛것을 지우면 성한 사본이 없어진다. 이 검사는 서비스가 다시 켜진 뒤에 돌아 멈춤에 안 들어간다.
+- **손으로 뜬 백업(`ohlcv.db.bak-<타임스탬프>`)은 건드리지 않는다.** 필요 없으면 직접 지운다.
+- 실패한 산출물(`.FAILED`)은 다음 주 실행이 시작할 때 치운다.
+- 요일·시각 바꾸기: `ALPHABLOCK_BACKUP_SCHEDULE='Sat *-*-* 04:02:00 Asia/Seoul' ./scripts/install-systemd.sh backup`
+- 서버가 그 시각에 꺼져 있었으면 그 주는 건너뛴다(켜지자마자 낮에 서비스를 멈추지 않게).
+- ⚠️ **같은 서버의 사본이라 서버 자체를 잃으면 함께 잃는다.** DB 손상·실수로 지운 경우만 막는다.
+- 끄기: `./scripts/uninstall-systemd.sh backup`(백업 파일은 남는다).
 
 ## 4d. 🚨 야간 타임라인 크론 지우기 (WAN-451 ②)
 
