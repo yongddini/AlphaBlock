@@ -187,6 +187,9 @@ export_table() {
     # 명령은 stdin 으로 넘긴다 — 인자 여러 개를 차례로 실행하는 CLI 동작은 옛 sqlite3
     # (서버 배포판)에 없을 수 있다.
     got="$(printf '.mode csv\n.import "%s" x\nSELECT COUNT(*) FROM x;\n' "$out" | sqlite3 :memory:)" || return 1
+    # CSV 모드 출력은 줄 끝이 CRLF일 수 있다(sqlite3 3.54 실측: `1\r\n`). `$(...)`는 `\n`만
+    # 지우므로 `\r`이 남아 같은 행 수가 「다르다」로 판정된다 — 숫자 비교 전에 걷어낸다.
+    got="${got//$'\r'/}"
     if [[ "$got" != "$src" ]]; then
         err "$t: 원본 ${src}행인데 CSV에서 ${got}행을 읽었습니다."
         return 1
