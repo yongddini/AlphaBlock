@@ -282,10 +282,13 @@ sudo systemctl start alphablock-backup.service
 tail -30 logs/backup.log
 ```
 
-순서는 이렇다: 빈 공간 확인 → 수집기·러너·점검 타이머 정지 → `db-backup.sh` →
+순서는 이렇다: 빈 공간 확인 → 텔레그램 「백업 시작」 → 수집기·러너·점검 타이머 정지 → `db-backup.sh` →
 **수집기·러너 켜기** → 따라잡을 때까지 최대 5분 기다렸다가 워치·doctor 타이머 켜기 →
 새 사본에 `quick_check` → **통과하면** 지난 주간 백업 삭제 → 텔레그램으로 결과 전송.
 
+- **텔레그램은 두 번 온다.** 멈추기 직전에 ⏳ 시작, 검사까지 끝나면 ✅/🚨 결과. 시작 알림을 못
+  보내도 백업은 그대로 간다(`logs/backup.log` 에 남는다). ⏳ 만 오고 결과가 없으면 아직 도는 중이다:
+  `systemctl is-active alphablock-backup`(`activating` = 도는 중) · `tail -20 logs/backup.log`
 - 🚨 **실패해도 서비스는 다시 켜진다.** 다시 켜는 단계가 `ExecStopPost` 에도 있어 실패·시간
   초과·강제 종료 뒤에도 돈다. 멈추기 전에 돌던 유닛만 켠다(일부러 꺼 둔 것은 그대로).
 - 🚨 **옛 사본은 새 사본이 `quick_check` 까지 통과한 뒤에만 지운다.** 원본이 깨져 있으면 그
