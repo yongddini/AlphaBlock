@@ -253,7 +253,7 @@ def format_daily_summary(
         # 스토캐스틱 팔 규칙 거부(WAN-451 ⑩) — 건별로 안 보내고 여기 모은다.
         if funnel.arm:
             lines.append("")
-            lines.append("*팔 규칙으로 건너뜀*")
+            lines.append("*스토캐스틱 팔 규칙으로 건너뜀*")
             for code, count in funnel.arm:
                 lines.append(f"· {ARM_REJECT_PHRASES.get(code, code)} …… {count}")
     return "\n".join(lines)

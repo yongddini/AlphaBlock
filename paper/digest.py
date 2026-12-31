@@ -109,7 +109,7 @@ def build_digest(
             return _empty_digest(period_label, runner_line)
         # 엔진 C만 도는 기간(WAN-451 ② 단계)에는 팔 거래가 없는 게 보통이다 — 「거래 없음」으로
         # 끝내면 엔진 C가 통째로 안 보인다.
-        lines = [HEADER, f"기간: `{period_label}`", "", "팔: 기간 내 청산 거래 없음", ""]
+        lines = [HEADER, f"기간: `{period_label}`", "", "스토캐스틱 팔: 기간 내 청산 거래 없음", ""]
         lines.extend(engine_c_lines)
         return "\n".join(lines)
 

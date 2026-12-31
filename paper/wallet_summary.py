@@ -69,6 +69,22 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return row is not None
 
 
+def _ledger_start(conn: sqlite3.Connection) -> int | None:
+    """장부의 첫 기록 시각 — 리셋하면 장부가 비므로 「이번 규칙으로 시작한 때」와 같다(WAN-467)."""
+    firsts: list[int] = []
+    for table, column in (
+        ("paper_equity_marks", "mark_ms"),
+        ("paper_trades", "entry_time"),
+        ("open_positions", "entry_time"),
+        ("tsmom_rebalances", "executed_ms"),
+    ):
+        if _has_table(conn, table):
+            got = conn.execute(f"SELECT MIN({column}) FROM {table}").fetchone()[0]
+            if got is not None:
+                firsts.append(int(got))
+    return min(firsts) if firsts else None
+
+
 def last_close(
     db_path: str | Path, symbol: str, at_ms: int, *, window_ms: int = DEFAULT_PRICE_WINDOW_MS
 ) -> float | None:
@@ -149,6 +165,10 @@ class WalletSnapshot:
     """엔진 C 정산 합(`settled_pnl − funding − cost` 전체)."""
     arm_positions: list[ArmPositionLine] = field(default_factory=list)
     engine_c: list[EngineCLine] = field(default_factory=list)
+    arm_closed: int = 0
+    """`arm_realized_total`에 들어간 팔 청산 건수(달러 손익이 있는 행)."""
+    started_ms: int | None = None
+    """장부 첫 기록 시각(첫 평가 · 첫 팔 진입 · 첫 리밸런싱 중 이른 것). 기록이 없으면 None."""
     legacy_rows: int = 0
     """`realized_pnl`이 NULL인 옛 %-only 행 수(있으면 실현 잔고가 그만큼 모자란다)."""
 
@@ -213,6 +233,7 @@ def read_wallet_snapshot(
         return WalletSnapshot(at_ms, initial_equity, 0.0, 0.0)
     try:
         arm_total = 0.0
+        arm_closed = 0
         legacy = 0
         if _has_table(conn, "paper_trades"):
             n, n_pnl, s = conn.execute(
@@ -220,7 +241,8 @@ def read_wallet_snapshot(
                 "FROM paper_trades"
             ).fetchone()
             arm_total = float(s)
-            legacy = int(n) - int(n_pnl)
+            arm_closed = int(n_pnl)
+            legacy = int(n) - arm_closed
         positions: list[tuple[str, str, str, float, float]] = []
         if _has_table(conn, "open_positions"):
             positions = [
@@ -245,6 +267,7 @@ def read_wallet_snapshot(
                     "ORDER BY asset"
                 ).fetchall()
             ]
+        started_ms = _ledger_start(conn)
     finally:
         conn.close()
     arm_lines = [
@@ -274,6 +297,8 @@ def read_wallet_snapshot(
         engine_c_total=ec_total,
         arm_positions=arm_lines,
         engine_c=ec_lines,
+        arm_closed=arm_closed,
+        started_ms=started_ms,
         legacy_rows=legacy,
     )
 
@@ -458,6 +483,16 @@ def _price(value: float) -> str:
     return text or "0"
 
 
+def _cumulative_lines(snapshot: WalletSnapshot) -> list[str]:
+    """시작 이후 엔진별 누적(WAN-467) — 두 줄의 합 + 초기 자본 = 실현 잔고."""
+    return [
+        "📊 시작 이후 누적",
+        f" · 스토캐스틱 팔(급락 매수)  {_signed(snapshot.arm_realized_total)}"
+        f" ({snapshot.arm_closed}건)",
+        f" · 추세추종  {_signed(snapshot.engine_c_total)}",
+    ]
+
+
 def _change_lines(change: WalletChange, *, label: str) -> list[str]:
     """변화 한 줄(확정 · 평가 포함 나란히) + 내역 — 하루 요약과 「/잔고」가 같은 모양(WAN-459)."""
     base = change.before_equity
@@ -539,6 +574,7 @@ def format_daily_wallet_summary(
         lines.append(f"⚠️ 달러 손익이 없는 옛 장부 행 {snapshot.legacy_rows}건 — 실현 잔고에서 빠짐")
     label = "시작 대비" if change.since_ms is None else f"{format_kst(change.since_ms)} 대비"
     lines += _change_lines(change, label=label)
+    lines += _cumulative_lines(snapshot)
     lines += _position_lines(snapshot, live_engine_c=False)
     return "\n".join(lines)
 
@@ -578,6 +614,7 @@ def format_balance_reply(
         lines.append(f"⚠️ 달러 손익이 없는 옛 장부 행 {snapshot.legacy_rows}건 — 실현 잔고에서 빠짐")
     if change is not None and last_mark is not None:
         lines += _change_lines(change, label=f"마지막 정산({format_kst(last_mark.mark_ms)}) 이후")
+    lines += _cumulative_lines(snapshot)
     lines += _position_lines(snapshot, live_engine_c=True)
     return "\n".join(lines)
 
