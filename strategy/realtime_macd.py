@@ -228,7 +228,7 @@ class RealtimeMacd:
 
         ⚠️ **EMA는 재귀적이라 `RealtimeBand`처럼 「꼬리만」 커밋할 수 없다** — 창이 없고
         상태가 처음부터의 모든 표본에 의존한다. 셋업마다 처음부터 재시딩하면 O(신호수 × n)
-        이므로 호출부는 증분 시더(`backtest.zone_limit_backtest._IncrementalMacdSeeder`)를
+        이므로 호출부는 체크포인트 시더(`backtest.zone_limit_backtest.macd_seeder`)를
         쓴다(`RealtimeRsi`와 같은 이유·같은 해법).
         """
         state = cls(params=params)

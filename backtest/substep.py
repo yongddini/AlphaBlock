@@ -36,7 +36,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from itertools import islice
 from typing import Protocol, runtime_checkable
 
 import pandas as pd
@@ -46,6 +45,8 @@ from strategy.realtime_macd import RealtimeMacd
 from strategy.realtime_rsi import RealtimeRsi
 
 _SUBSTEP_COLUMNS = ("open_time", "high", "low", "close")
+#: WAN-484 존 밖 1분 건너뛰기의 안전 여유(상대). 결과를 바꾸지 않으려고 문턱을 이만큼 넉넉히 둔다.
+_REACH_MARGIN = 1e-9
 
 
 class ZoneLimitStatus(StrEnum):
@@ -137,6 +138,26 @@ class PathProbeProvider(Protocol):
 
     def probe_limit(self, live_price: float) -> float | None:
         """`live_price`를 밴드 표본으로 썼을 때의 지정가(주문이 없으면 `None`)."""
+        ...
+
+
+@runtime_checkable
+class LimitBoundProvider(Protocol):
+    """지정가가 **가장 체결되기 쉬운 쪽**으로 갈 수 있는 한계를 아는 공급자 (WAN-484, 성능 전용).
+
+    `LiveLimitProvider`의 선택적 확장이다. 봉내 라이브 밴드의 지정가는 존 근단(+오프셋)보다
+    체결 쉬운 쪽으로 갈 수 없다(밴드가 존 위면 근단, 존 안이면 밴드값, 존 아래면 주문 없음 —
+    `deviation_entry_price`). 그래서 시뮬레이터는 그 한계의 체결 문턱(관통 포함)에도 안 닿은
+    1분은 밴드를 다시 계산하지 않고 건너뛴다 — 그 1분에는 어떤 지정가로도 체결이 안 나므로
+    판정이 같다.
+
+    `limit_bound`는 롱이면 지정가의 **최댓값**, 숏이면 **최솟값**이다. `None`이면 한계를 모른다
+    (= 매 스텝 정확히 계산) — 인과 모드(`intrabar_causal`)는 `limit_price` 호출이 지연선을
+    굴리므로 건너뛸 수 없어 `None`이다.
+    """
+
+    def limit_bound(self) -> float | None:
+        """가장 체결되기 쉬운 쪽의 지정가 한계(롱=최대 · 숏=최소). `None` = 모름."""
         ...
 
 
@@ -699,7 +720,7 @@ def simulate_zone_limit_trade(
     order_rested = live_limit is None
     # WAN-203 성능: 호출부가 전체 `substeps`(수백만 개)와 시작 오프셋 `start`를 넘긴다 —
     # `substeps[start:]`로 복사하면 후보마다 O(전체 길이)라 15m·긴 창이 초선형으로 느려진다.
-    # `islice`로 복사 없이 `start`부터 순회하면 **비트 단위로 동일**(같은 순서·같은 원소).
+    # `start`부터 순회하면 **비트 단위로 동일**(같은 순서·같은 원소 — WAN-484가 번호 순회로).
     current_htf = substeps[start].htf_bar_time
     htf_elapsed = 0  # 주문 이후 마감된 상위TF 봉 수
     running_close: float | None = None
@@ -733,6 +754,18 @@ def simulate_zone_limit_trade(
     hold_probe_provider: PathProbeProvider | None = (
         live_limit if observe_hold_path and isinstance(live_limit, PathProbeProvider) else None
     )
+    # WAN-484 성능: 미체결 동안 체결이 원리적으로 불가능한 1분을 건너뛸 문턱(관통 포함). 롱은
+    # 저가가 이 값보다 높으면, 숏은 고가가 이 값보다 낮으면 어떤 지정가로도 닿지 않는다.
+    # 주문이 한 번 걸린 뒤(`order_rested`)에만 쓴다 — 그 전에 건너뛰면 「주문이 걸린 적 있나」
+    # (체결률 분모, WAN-375)가 달라진다.
+    reach_trigger: float | None = None
+    if live_limit is not None and isinstance(live_limit, LimitBoundProvider):
+        bound = live_limit.limit_bound()
+        if bound is not None:
+            # 문턱 계산(`p − p·관통`)은 부동소수 반올림 때문에 끝자리에서 단조가 아닐 수 있다 —
+            # 상대 1e-9만큼 넉넉히 잡아(건너뛰는 1분이 조금 줄 뿐) 판정이 절대 바뀌지 않게 한다.
+            raw = _fill_trigger(bound)
+            reach_trigger = raw * (1.0 + _REACH_MARGIN) if is_long else raw * (1.0 - _REACH_MARGIN)
     hold_screen_provider: HoldBreakScreenProvider | None = (
         live_limit
         if hold_probe_provider is not None and isinstance(live_limit, HoldBreakScreenProvider)
@@ -761,7 +794,10 @@ def simulate_zone_limit_trade(
         """호출부에 돌려줄 손절 참조가(진입 시점 값). 체결 전이면 현재 손절선."""
         return entry_stop if entry_stop is not None else active_stop
 
-    for step in islice(substeps, start, None):
+    # WAN-484: `islice(substeps, start, None)`은 복사는 없지만 앞의 `start`개를 하나씩
+    # 넘긴다(후보마다 O(start)). 번호로 바로 시작한다 — 같은 순서 · 같은 원소라 비트 동일.
+    for step_index in range(start, len(substeps)):
+        step = substeps[step_index]
         # WAN-336: 이 스텝에서 방금 체결됐는가 — `no_same_step_tp`가 익절 판정을 미루는
         # 단 하나의 조건이다. 매 스텝 초기화하므로 체결 다음 스텝부터는 거짓이다.
         just_entered = False
@@ -792,6 +828,14 @@ def simulate_zone_limit_trade(
             if live_limit is None:
                 assert static_trigger is not None
                 current_limit, fill_trigger = limit_price, static_trigger
+            elif (
+                order_rested
+                and reach_trigger is not None
+                and (step.low > reach_trigger if is_long else step.high < reach_trigger)
+            ):
+                # WAN-484: 이 1분은 존 근단(+오프셋)의 체결 문턱에도 안 닿았다 — 밴드를 다시
+                # 계산해도 체결이 안 나므로 건너뛴다(상태를 굴리지 않는 `intrabar_live`에서만).
+                continue
             else:
                 # WAN-119: 밴드가 현재가를 표본으로 쓰므로 지정가가 봉내에 움직인다.
                 # `None`이면 지금 주문판에 주문이 없다 — 다음 스텝에 생길 수 있으므로
@@ -1138,7 +1182,10 @@ def simulate_fixed_entry_exits(
             return (hold_high[idx] - entry_price) / risk, (hold_low[idx] - entry_price) / risk
         return (entry_price - hold_low[idx]) / risk, (entry_price - hold_high[idx]) / risk
 
-    for step in islice(substeps, entry_index, None):
+    # WAN-484: `islice(substeps, entry_index, None)`은 복사는 없지만 앞의 `entry_index`개를 하나씩
+    # 넘긴다(후보마다 O(entry_index)). 번호로 바로 시작한다 — 같은 순서 · 같은 원소라 비트 동일.
+    for step_index in range(entry_index, len(substeps)):
+        step = substeps[step_index]
         if remaining == 0:
             break
         stop_hit = step.low <= stop_price if is_long else step.high >= stop_price

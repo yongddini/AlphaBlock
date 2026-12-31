@@ -25,7 +25,6 @@ from backtest.zone_limit_backtest import (
     StopLossContext,
     TakeProfitContext,
     _Candidate,
-    _IncrementalRsiSeeder,
     _IntrabarLiveLimit,
     _line_snapshots,
     _sequence_and_cost,
@@ -33,6 +32,7 @@ from backtest.zone_limit_backtest import (
     _trailing_adv_usd_by_pos,
     build_result_from_trades,
     build_zone_limit_candidates,
+    rsi_seeder,
     run_zone_limit_backtest,
     run_zone_limit_backtest_verbose,
     sequence_with_candidates,
@@ -1170,7 +1170,7 @@ def test_zone_limit_offset_makes_fills_easier_for_longs() -> None:
 
 def test_incremental_rsi_seeder_matches_full_reseed_for_increasing_cuts() -> None:
     closes = [100.0 + i * 0.3 - (i % 7) for i in range(500)]
-    seeder = _IncrementalRsiSeeder(closes, length=14)
+    seeder = rsi_seeder(closes, length=14)
     for cut in (0, 1, 14, 15, 100, 100, 250, 499):
         expected = RealtimeRsi.seed_from_closed(closes[:cut], length=14)
         assert seeder.seed(cut) == expected
@@ -1180,7 +1180,7 @@ def test_incremental_rsi_seeder_matches_full_reseed_for_out_of_order_cuts() -> N
     """오더블록 확정 순서와 첫 탭 순서가 어긋나 cut이 감소하는 드문 경우도 정확해야
     한다(`entry_candidate_signals`가 전역적으로 시각 오름차순임을 보장하지 않음)."""
     closes = [100.0 + i * 0.3 - (i % 7) for i in range(500)]
-    seeder = _IncrementalRsiSeeder(closes, length=14)
+    seeder = rsi_seeder(closes, length=14)
     for cut in (200, 50, 300, 10, 400, 5):
         expected = RealtimeRsi.seed_from_closed(closes[:cut], length=14)
         assert seeder.seed(cut) == expected
@@ -1190,7 +1190,7 @@ def test_incremental_rsi_seeder_returns_independent_copy() -> None:
     """`seed()` 반환값을 호출자가 변형해도(시뮬레이션이 상태를 진행시킴) 다음 시딩에
     영향이 없어야 한다 — 내부 상태를 그대로 공유하면 이후 시그널의 RSI가 오염된다."""
     closes = [100.0 + i for i in range(50)]
-    seeder = _IncrementalRsiSeeder(closes, length=14)
+    seeder = rsi_seeder(closes, length=14)
     state = seeder.seed(20)
     state.commit(9999.0)
     again = seeder.seed(20)

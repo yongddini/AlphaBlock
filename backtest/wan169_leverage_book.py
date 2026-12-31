@@ -69,6 +69,8 @@ from backtest.zone_limit_backtest import (
     _prepare_htf,
     build_result_from_trades,
     build_zone_limit_candidates,
+    macd_seeder,
+    rsi_seeder,
     sequence_with_candidates,
 )
 from common.costs import Liquidity
@@ -538,6 +540,10 @@ def reentry_candidates_for_window(
     htf_closes = ctx.htf_closes
     substeps = ctx.substeps
     substep_times = ctx.substep_times
+    # WAN-484: 재무장 RSI/MACD 시딩을 창 하나에 시더 하나로 — 후보마다 처음부터 다시 커밋하지
+    # 않는다. 시더는 `closes[:cut]`을 처음부터 커밋한 것과 같은 상태를 내므로 결과는 그대로다.
+    rsi_seed = rsi_seeder(htf_closes, params.rsi_length)
+    macd_seed = macd_seeder(htf_closes) if (observe_macd or observe_confirmation) else None
     out: list[_Candidate] = []
     for cand, trade in paired:
         # WAN-323: 익절뿐 아니라 **본절 청산**도 재무장 대상이다 — 본절은 존 무효화 경계를
@@ -569,6 +575,8 @@ def reentry_candidates_for_window(
                 observe_macd=observe_macd,
                 # WAN-383 §0 관측 전용 — 같은 이유로 재진입 거래에도 트리거를 잰다.
                 observe_confirmation=observe_confirmation,
+                rsi_seed=rsi_seed,
+                macd_seed=macd_seed,
             )
         )
     return out

@@ -86,6 +86,7 @@ from backtest.substep import (
 )
 from backtest.sweep import timeframe_to_ms
 from backtest.zone_limit_backtest import (
+    CheckpointSeeder,
     _Candidate,
     _IntrabarLiveLimit,
     _prepare_htf,
@@ -178,6 +179,18 @@ def _direction(side: PositionSide) -> OrderBlockDirection:
     return OrderBlockDirection.BULLISH if side is PositionSide.LONG else OrderBlockDirection.BEARISH
 
 
+def _macd_at(
+    htf_closes: Sequence[float],
+    macd_params: MacdParams,
+    cut: int,
+    macd_seed: CheckpointSeeder[RealtimeMacd] | None,
+) -> RealtimeMacd:
+    """`closes[:cut]`로 시딩한 MACD 상태 — 시더가 있으면 거기서(WAN-484), 없으면 처음부터."""
+    if macd_seed is not None:
+        return macd_seed.seed(cut)
+    return RealtimeMacd.seed_from_closed(htf_closes, macd_params, end=cut)
+
+
 def _iter_reentries(
     cand: _Candidate,
     *,
@@ -200,6 +213,8 @@ def _iter_reentries(
     observe_macd: bool = False,
     observe_confirmation: bool = False,
     macd_params: MacdParams = DEFAULT_MACD_PARAMS,
+    rsi_seed: CheckpointSeeder[RealtimeRsi] | None = None,
+    macd_seed: CheckpointSeeder[RealtimeMacd] | None = None,
 ) -> Iterator[tuple[_Candidate, _Reentry]]:
     """익절로 닫힌 한 존의 재무장 루프 코어 — `(_Candidate, _Reentry)`를 하나씩 낸다.
 
@@ -221,6 +236,13 @@ def _iter_reentries(
     같은 래더 규칙**을 받는다 — 팔마다 규칙이 갈리면 "재진입만 전량 익절"인 잡종 엔진을
     재게 된다. 안 주면(기본) 예전과 **비트 단위로 같다**(기존 wan228/231/261/263/267/269/
     271/280/282 CSV 재현).
+
+    `rsi_seed`·`macd_seed`(WAN-484, 성능 전용)는 **같은 `htf_closes`**로 만든 체크포인트 시더
+    (`zone_limit_backtest.rsi_seeder`·`macd_seeder`)다 — 한 창의 후보를 여럿 돌리는 호출부가
+    한 번 만들어 넘기면 재무장마다 처음부터 다시 시딩하지 않는다. 시더는 `closes[:cut]`을
+    처음부터 커밋한 것과 **정확히 같은** 상태를 내므로 결과는 그대로다. 안 주면 예전처럼
+    매번 처음부터 시딩한다. ⚠️ RSI 시더의 `length`는 `params.rsi_length`, MACD 시더의 파라미터는
+    `macd_params`와 같아야 한다(호출부 계약).
     """
     ob = cand.order_block
     if ob is None:
@@ -267,20 +289,18 @@ def _iter_reentries(
         # 재무장 봉 직전까지의 확정봉으로 RSI 시딩(엔진과 같은 규칙) — 채택 게이트가
         # `unconditional`이라 값은 안 보지만, 다른 게이트에서도 올바르게 돌게 시딩한다.
         cut = bisect.bisect_left(htf_times, substeps[start].htf_bar_time)
-        rsi_state = RealtimeRsi.seed_from_closed(htf_closes[:cut], length=params.rsi_length)
+        rsi_state = (
+            rsi_seed.seed(cut)
+            if rsi_seed is not None
+            else RealtimeRsi.seed_from_closed(htf_closes[:cut], length=params.rsi_length)
+        )
         # WAN-372 관측 전용 — base 후보와 **같은 규칙·같은 시딩**으로 색을 단다. 한쪽만
         # 달면 재진입 거래가 색 표에서 통째로 「워밍업」으로 빠진다(WAN-345 부류).
-        macd_state = (
-            RealtimeMacd.seed_from_closed(htf_closes, macd_params, end=cut)
-            if observe_macd
-            else None
-        )
+        macd_state = _macd_at(htf_closes, macd_params, cut, macd_seed) if observe_macd else None
         # WAN-383 §0 관측 전용 — base 후보와 **같은 규칙·같은 시딩**으로 트리거를 잰다.
         # 한쪽만 배선하면 재진입 거래가 §1 인구조사에서 통째로 빠진다(WAN-345 부류).
         confirm_state = (
-            RealtimeMacd.seed_from_closed(htf_closes, macd_params, end=cut)
-            if observe_confirmation
-            else None
+            _macd_at(htf_closes, macd_params, cut, macd_seed) if observe_confirmation else None
         )
 
         if entry_rule == "band":
@@ -509,6 +529,8 @@ def reentry_candidates(
     observe_macd: bool = False,
     observe_confirmation: bool = False,
     macd_params: MacdParams = DEFAULT_MACD_PARAMS,
+    rsi_seed: CheckpointSeeder[RealtimeRsi] | None = None,
+    macd_seed: CheckpointSeeder[RealtimeMacd] | None = None,
 ) -> list[_Candidate]:
     """익절 후 재무장 재진입을 **북 시퀀서에 주입할 `_Candidate`로** 낸다(WAN-261).
 
@@ -578,6 +600,8 @@ def reentry_candidates(
             observe_macd=observe_macd,
             observe_confirmation=observe_confirmation,
             macd_params=macd_params,
+            rsi_seed=rsi_seed,
+            macd_seed=macd_seed,
         )
     ]
 

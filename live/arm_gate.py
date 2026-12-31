@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import shutil
 import sqlite3
@@ -52,7 +53,7 @@ from backtest import wan436_stoch_crowd_rules as w
 from backtest import wan439_crash_size_layer as c
 from backtest.run import parse_date_ms
 from backtest.sweep import timeframe_to_ms
-from backtest.wan169_leverage_book import run_cells
+from backtest.wan169_leverage_book import CellPayload, run_cells
 from common.timefmt import format_kst
 from data.storage import OhlcvStore
 from data.universe import ARM_TIMEFRAMES, rebalance_at
@@ -168,6 +169,21 @@ def first_window_start(replay_from: int, timeframe: str, lookback_bars: int) -> 
     return max(0, replay_from - max(MEMORY_DAYS * DAY, bars_ms))
 
 
+def _with_empty_cold_funding(payload: CellPayload) -> CellPayload:
+    """차가운 구간을 안 돌린 payload에 빈 is/oos 펀딩을 채운다 (WAN-484).
+
+    배치(`place_segments`)는 full · is · oos_warm 세 구간을 돌며 구간마다 `payload.funding`을
+    읽는다 — 차가운 구간을 안 돌리면 그 키가 없어 `KeyError: 'is'`로 죽는다. 그 구간들의 후보는
+    배치 직전에 비워지므로(`w.place`) 펀딩을 비워도 full 거래는 하나도 안 움직인다.
+    """
+    missing = {
+        seg: () for seg in (harness.SEGMENT_IS, harness.SEGMENT_OOS) if seg not in payload.funding
+    }
+    if not missing:
+        return payload
+    return dataclasses.replace(payload, funding={**payload.funding, **missing})
+
+
 def canon(
     symbols: Sequence[str],
     replay_from: int,
@@ -205,10 +221,17 @@ def canon(
             start=start,
             end=_day(cap + DAY - 1),
             jobs=jobs,
+            # WAN-484: 정본은 `full` 후보만 쓴다(`build_entries`·`place`가 full만 읽는다) —
+            # 안 쓰는 차가운 is/oos 구간을 다시 탐지·시뮬하지 않는다.
+            cold_segments=False,
             **a424.base_cell_kwargs(),
         )
     }
-    payloads = [cells[(harness.normalize_symbol(s), tf)] for s in symbols for tf in ARM_TIMEFRAMES]
+    payloads = [
+        _with_empty_cold_funding(cells[(harness.normalize_symbol(s), tf)])
+        for s in symbols
+        for tf in ARM_TIMEFRAMES
+    ]
     store = OhlcvStore(harness.DB_PATH)
     try:
         entries = [
