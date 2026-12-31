@@ -42,7 +42,7 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from itertools import islice
+from typing import Generic, TypeVar
 
 import pandas as pd
 
@@ -553,6 +553,19 @@ class _IntrabarLiveLimit:
                 "서브스텝 종가라 「이 틱이 p였다면」이 성립하지 않는다, WAN-328)."
             )
         return self._limit_from_sample(live_price)
+
+    def limit_bound(self) -> float | None:
+        """지정가가 가장 체결되기 쉬운 쪽으로 갈 수 있는 한계 (WAN-484 성능 전용 · 판정 불변).
+
+        `deviation_entry_price`는 근단 · 밴드(존 안) · 없음 중 하나를 내므로 지정가는 존 근단보다
+        체결 쉬운 쪽으로 못 간다. `select_only`면 `zone_limit_price`(근단 · 중앙 · 원단)라 역시
+        근단을 못 넘는다. 오프셋은 양의 배율 곱이라 순서를 보존한다 — 그래서 한계는
+        「근단 + 오프셋」이다. 인과 모드는 `limit_price`가 지연선을 굴려 건너뛸 수 없으므로 `None`.
+        """
+        if self.causal:
+            return None
+        proximal = self.order_block.top if self.is_long else self.order_block.bottom
+        return self.params.apply_zone_limit_offset(float(proximal), is_long=self.is_long)
 
     def hold_break_screen(self) -> tuple[float, float] | None:
         """보유 중 밴드 무너짐 판정의 **걸러내기 구간** (WAN-375 성능 전용 · 판정 불변).
@@ -1167,13 +1180,9 @@ def build_zone_limit_candidates(
     effective_oversold = params.rsi_oversold if rsi_oversold is None else rsi_oversold
     effective_overbought = params.rsi_overbought if rsi_overbought is None else rsi_overbought
     effective_gate_mode = params.rsi_gate_mode if rsi_gate_mode is None else rsi_gate_mode
-    rsi_seeder = _IncrementalRsiSeeder(closes, params.rsi_length)
+    rsi_seed = rsi_seeder(closes, params.rsi_length)
     # WAN-372 관측 전용 — 안 켜면 만들지도 않아 비용이 0이다.
-    macd_seeder = (
-        _IncrementalMacdSeeder(closes, macd_params)
-        if (observe_macd or observe_confirmation)
-        else None
-    )
+    macd_seed = macd_seeder(closes, macd_params) if (observe_macd or observe_confirmation) else None
     # 체결률 하향 민감도(WAN-96). rate=0이면 난수를 아예 뽑지 않아 기본 실행은 WAN-95와
     # 비트 단위로 동일하다.
     dropout_rng = random.Random(params.fill_dropout_seed) if params.fill_dropout_rate > 0 else None
@@ -1289,7 +1298,7 @@ def build_zone_limit_candidates(
         start = bisect.bisect_left(substep_times, signal.trigger_time)
         # WAN-203 성능: `substeps[start:]`로 잘라 넘기면 후보마다 수백만 서브스텝을 복사해
         # 15m·긴 창이 초선형으로 느려진다(list_subscript 핫스팟). 전체 리스트 + `start`
-        # 오프셋만 넘기고 시뮬레이터가 `islice`로 순회한다 — 비트 단위로 동일하다.
+        # 오프셋만 넘기고 시뮬레이터가 그 번호부터 순회한다 — 비트 단위로 동일하다.
         if start >= len(substeps):
             continue
         tap_htf = (signal.trigger_time // htf_ms) * htf_ms
@@ -1333,8 +1342,8 @@ def build_zone_limit_candidates(
             tp_price = _resolve_take_profit(params, is_long, limit_price, stop_price, lines)
 
         cut = bisect.bisect_left(times, substeps[start].htf_bar_time)
-        rsi_state = rsi_seeder.seed(cut)
-        macd_state = macd_seeder.seed(cut) if (macd_seeder is not None and observe_macd) else None
+        rsi_state = rsi_seed.seed(cut)
+        macd_state = macd_seed.seed(cut) if (macd_seed is not None and observe_macd) else None
         live_limit: _IntrabarLiveLimit | None = None
         if live_band_mode:
             assert deviation is not None
@@ -1403,7 +1412,7 @@ def build_zone_limit_candidates(
         confirmation: ConfirmationProbe | None = None
         if (
             observe_confirmation
-            and macd_seeder is not None
+            and macd_seed is not None
             and outcome.entry_time is not None
             and outcome.entry_price is not None
         ):
@@ -1412,7 +1421,7 @@ def build_zone_limit_candidates(
             confirmation = scan_confirmation(
                 substeps,
                 start,
-                macd_state=macd_seeder.seed(cut),
+                macd_state=macd_seed.seed(cut),
                 entry_time=outcome.entry_time,
                 entry_price=outcome.entry_price,
                 invalidation_time=invalidation_at,
@@ -1679,7 +1688,10 @@ def scan_confirmation(
     scan_end = substeps[start].time
     window_closed = False
 
-    for step in islice(substeps, start, None):
+    # WAN-484: `islice(substeps, start, None)`은 복사는 없지만 앞의 `start`개를 하나씩
+    # 넘긴다(후보마다 O(start)). 번호로 바로 시작한다 — 같은 순서 · 같은 원소라 비트 동일.
+    for step_index in range(start, len(substeps)):
+        step = substeps[step_index]
         if invalidation_time is not None and step.time >= invalidation_time:
             window_closed = True
             break
@@ -1746,64 +1758,101 @@ def _seed_rsi(
     return RealtimeRsi.seed_from_closed(closes[:cut], length=params.rsi_length)
 
 
-class _IncrementalRsiSeeder:
-    """시그널마다 `RealtimeRsi`를 처음부터 재시딩하던 것을 증분 커밋으로 줄인다(WAN-78).
+S = TypeVar("S")
 
-    프로파일링 결과 `_seed_rsi`(매 시그널마다 `closes[:cut]` 전체를 0부터 재커밋)가
-    셋업 많은 구간에서 전체 실행 시간의 절반 이상을 먹었다 — 신호 수만큼 O(n) 재계산이
-    반복되는 O(신호수×n) 병목. 시그널은 보통 시간 오름차순(`cut` 오름차순)이지만
-    보장되지는 않는다(오더블록 확정 순서 ≠ 첫 탭 순서일 수 있음). `cut`이 지금까지
-    커밋한 지점 이상이면 그 접두사 상태에서 증분 커밋만 하고(정확히 `_seed_rsi`와
-    동일한 최종 상태), 그 미만이면(드묾) 정확성을 위해 `_seed_rsi`로 처음부터 다시
-    시딩한다 — 어느 경우든 반환값은 항상 `_seed_rsi(params, times, closes, ...)`와
-    동일하다(`RealtimeRsi.commit`이 순서에 대해 결합법칙적이므로).
+#: 체크포인트 간격(WAN-484). 이 봉 수마다 상태 사본을 하나씩 남긴다 — 과거 지점으로 돌아가는
+#: 시딩은 가장 가까운 체크포인트에서 최대 `_SEED_CHECKPOINT_STRIDE - 1`번만 커밋하면 된다.
+#: 값은 결과에 영향이 없다(어느 간격이든 같은 접두사를 같은 순서로 커밋한다) — 메모리와
+#: 재커밋 수의 교환일 뿐이다(6년 15m ≈ 21만 봉 → 사본 약 820개).
+_SEED_CHECKPOINT_STRIDE = 256
 
-    `seed()`는 내부 진행 상태의 **사본**을 반환한다 — 호출자(`simulate_zone_limit_trade`)가
-    반환값을 변형해도 다음 시그널의 시딩에 영향이 없어야 하기 때문이다.
+
+class CheckpointSeeder(Generic[S]):
+    """확정봉 종가 접두사 `closes[:cut]`로 시딩한 지표 상태를 내는 공용 시더 (WAN-78 → WAN-484).
+
+    재귀 지표(RSI의 Wilder RMA · MACD의 EMA)는 창이 없어 상태가 처음부터의 모든 표본에
+    의존한다 — 셋업마다 0부터 재커밋하면 O(신호수 × n)이다. 옛 증분 시더(WAN-78)는
+    「`cut`이 지금까지 커밋한 지점 이상이면 이어서 커밋, 미만이면 처음부터」였는데, 존
+    목록이 **최신이 앞**(`strategy/order_blocks.py`의 `insert(0, …)`)이라 시그널이 시간
+    역순으로 와서 거의 매번 처음부터 다시 돌았다(실측 867회 중 861회).
+
+    이제 앞으로 굴러가는 동안 `_SEED_CHECKPOINT_STRIDE` 봉마다 상태 **사본**을 남기고, 과거
+    지점은 가장 가까운 앞 체크포인트에서 이어서 커밋한다. 어느 경로든 결과는
+    `closes[:cut]`을 처음부터 순서대로 커밋한 것과 **정확히 같다** — 커밋은 같은 접두사를
+    같은 순서로 밟는 결정적 연산이고, 체크포인트는 그 중간 상태의 사본일 뿐이다.
+
+    `seed()`는 언제나 **사본**을 낸다 — 시뮬레이터가 반환값을 굴리므로 다음 시그널의
+    시딩이 오염되면 안 된다. `commits`는 지금까지 한 커밋 수다(회귀 테스트가 「처음부터
+    다시 돌지 않는다」를 횟수로 잰다).
     """
 
-    def __init__(self, closes: list[float], length: int) -> None:
+    def __init__(
+        self,
+        closes: Sequence[float],
+        fresh: Callable[[], S],
+        clone: Callable[[S], S],
+        commit: Callable[[S, float], None],
+        *,
+        stride: int = _SEED_CHECKPOINT_STRIDE,
+    ) -> None:
+        if stride < 1:
+            raise ValueError(f"stride는 1 이상이어야 합니다: {stride}")
         self._closes = closes
-        self._length = length
-        self._state = RealtimeRsi(length=length)
+        self._clone = clone
+        self._commit = commit
+        self._stride = stride
+        self._state = fresh()
         self._committed = 0
+        #: `_checkpoints[j]` = `closes[: j * stride]`를 커밋한 상태의 사본.
+        self._checkpoints: list[S] = [clone(self._state)]
+        self.commits = 0
 
-    def seed(self, cut: int) -> RealtimeRsi:
-        if cut < self._committed:
-            return RealtimeRsi.seed_from_closed(self._closes[:cut], length=self._length)
-        for close in self._closes[self._committed : cut]:
-            self._state.commit(close)
-        self._committed = cut
-        return copy.copy(self._state)
+    def seed(self, cut: int) -> S:
+        cut = max(0, min(cut, len(self._closes)))
+        if cut >= self._committed:
+            while self._committed < cut:
+                self._commit(self._state, float(self._closes[self._committed]))
+                self._committed += 1
+                self.commits += 1
+                if self._committed % self._stride == 0:
+                    self._checkpoints.append(self._clone(self._state))
+            return self._clone(self._state)
+        base = cut // self._stride
+        state = self._clone(self._checkpoints[base])
+        for i in range(base * self._stride, cut):
+            self._commit(state, float(self._closes[i]))
+            self.commits += 1
+        return state
 
 
-class _IncrementalMacdSeeder:
-    """`_IncrementalRsiSeeder`의 MACD 판(WAN-372) — 같은 이유·같은 계약.
+def _rsi_commit(state: RealtimeRsi, close: float) -> None:
+    state.commit(close)
 
-    MACD도 재귀 EMA라 셋업마다 `closes[:cut]`을 0부터 재커밋하면 O(신호수 × n)이 된다
-    (`RealtimeBand`처럼 「꼬리만」 커밋하는 지름길은 없다 — 창이 없고 상태가 처음부터의
-    모든 표본에 의존한다). `cut`이 지금까지 커밋한 지점 이상이면 접두사 상태에서 증분
-    커밋만 하고, 그 미만이면(드묾 — 오더블록 확정 순서 ≠ 첫 탭 순서) 처음부터 다시
-    시딩한다. 어느 경우든 반환값은 `RealtimeMacd.seed_from_closed(closes, end=cut)`와
-    **정확히 같다**(`commit`이 접두사에 대해 결정적이므로).
 
-    `seed()`는 진행 상태의 **사본**을 낸다 — 시뮬레이터가 반환값을 굴리므로 다음 시그널의
-    시딩이 오염되면 안 된다.
-    """
+def _macd_commit(state: RealtimeMacd, close: float) -> None:
+    state.commit(close)
 
-    def __init__(self, closes: list[float], params: MacdParams = DEFAULT_MACD_PARAMS) -> None:
-        self._closes = closes
-        self._params = params
-        self._state = RealtimeMacd(params=params)
-        self._committed = 0
 
-    def seed(self, cut: int) -> RealtimeMacd:
-        if cut < self._committed:
-            return RealtimeMacd.seed_from_closed(self._closes, self._params, end=cut)
-        for close in self._closes[self._committed : cut]:
-            self._state.commit(close)
-        self._committed = cut
-        return self._state.copy()
+def rsi_seeder(closes: Sequence[float], length: int) -> CheckpointSeeder[RealtimeRsi]:
+    """RSI 시더 — `RealtimeRsi.seed_from_closed(closes[:cut], length)`와 같은 상태를 낸다."""
+    return CheckpointSeeder(
+        closes,
+        fresh=lambda: RealtimeRsi(length=length),
+        clone=copy.copy,
+        commit=_rsi_commit,
+    )
+
+
+def macd_seeder(
+    closes: Sequence[float], params: MacdParams = DEFAULT_MACD_PARAMS
+) -> CheckpointSeeder[RealtimeMacd]:
+    """MACD 시더(WAN-372) — `RealtimeMacd.seed_from_closed(closes, params, end=cut)`와 같다."""
+    return CheckpointSeeder(
+        closes,
+        fresh=lambda: RealtimeMacd(params=params),
+        clone=RealtimeMacd.copy,
+        commit=_macd_commit,
+    )
 
 
 def sequence_with_candidates(
