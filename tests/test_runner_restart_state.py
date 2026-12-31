@@ -125,10 +125,14 @@ class _Rig:
         name: str,
         params: ConfluenceParams | None = None,
         catchup_max_ms: int = 48 * 3_600_000,
+        lookback_bars: int = 500,
+        bootstrap_days: int = 0,
     ) -> None:
         self.db = tmp_path / f"{name}.db"
         self._params = params if params is not None else ConfluenceParams(max_zone_width_atr=None)
         self._catchup_max_ms = catchup_max_ms
+        self._lookback_bars = lookback_bars
+        self._bootstrap_days = bootstrap_days
         self.now = {"ms": 0}
         self.store = OhlcvStore(self.db)
         self._open()
@@ -162,7 +166,8 @@ class _Rig:
             executor=self.executor,
             params=self._params,
             series=[(_SYMBOL, _TF)],
-            lookback_bars=500,
+            lookback_bars=self._lookback_bars,
+            bootstrap_days=self._bootstrap_days,
             poll_interval_seconds=1.0,
             engine_state=self.engine_state,
             catchup_max_ms=self._catchup_max_ms,
@@ -329,6 +334,124 @@ def test_restart_midbar_with_resting_order_matches_continuous(
     assert any(row[5] == "filled" for row in b.journal_rows())
     assert len(b.trade_rows()) == 1
     a.close()
+    b.close()
+
+
+# -- 오래된 존 기억이 재시작을 넘어 이어진다(WAN-481) --------------------------
+
+_OLD_LOOKBACK = 20
+_OLD_DAYS = 1  # 24봉 — 평소 창(20봉)보다 길다.
+
+
+def _install_window_detector(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """창이 존의 시작을 덮을 때만 그 존을 찾는 탐지기 — 받은 창 길이를 차례로 적는다."""
+    zone = _resting_zone().model_copy(update={"start_time": 8 * _H, "confirmed_time": 9 * _H})
+    seen: list[int] = []
+
+    class _Stub:
+        def __init__(self, params: object = None) -> None:
+            pass
+
+        def run(self, df: pd.DataFrame) -> OrderBlockResult:
+            seen.append(len(df))
+            found = [zone] if int(df["open_time"].iloc[0]) <= zone.start_time else []
+            return OrderBlockResult(order_blocks=found, signals=[])
+
+    monkeypatch.setattr(limit_engine, "OrderBlockDetector", _Stub)
+    return seen
+
+
+_OLD_ZONE_BARS = [
+    _m1(_FORMING, 100.5, 101.5, 101.0),  # 존 밖 — 첫 폴링(여기서 스냅샷이 처음 저장된다).
+    _m1(_FORMING + _M, 99.4, 101.0, 100.0),  # 탭 — 예약만.
+    _m1(_FORMING + 2 * _M, 96.0, 99.0, 98.0),  # 지정가 관통 — 체결.
+    _m1(_FORMING + 3 * _M, 80.0, 99.0, 81.0),  # 손절.
+]
+
+
+def _old_zone_rig(tmp_path: Path, name: str) -> _Rig:
+    rig = _Rig(tmp_path, name=name, lookback_bars=_OLD_LOOKBACK, bootstrap_days=_OLD_DAYS)
+    _seed_htf(rig, _DESC_CLOSES)
+    return rig
+
+
+def _forget_old_zones(rig: _Rig) -> None:
+    """WAN-481 이전 러너가 첫 봉 마감 전에 남긴 스냅샷으로 되돌린다 — 오래된 존도 표시도 없다."""
+    snap = rig.engine_state.load(_SYMBOL, _TF)
+    assert snap is not None
+    dump = snap.model_dump()
+    dump.pop("memory_days")
+    dump["zones"] = [z for z in dump["zones"] if z["carried_ob"] is None]
+    assert len(dump["zones"]) < len(snap.zones)
+    rig.engine_state.save(_SYMBOL, _TF, SeriesStateSnapshot.model_validate(dump))
+
+
+def test_restart_before_the_first_bar_close_keeps_old_zones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """첫 가동 뒤 상위TF 봉이 닫히기 전에 재시작해도 평소 창 밖의 존을 안 잊는다.
+
+    2026-10-16 첫 가동 직후 재시작 두 번에 1h 칸들이 1500봉보다 오래된 존을 전부 잊었고, 그 뒤
+    두 달 동안 그 존의 신호가 장부에 없었다. 재시작은 긴 창 탐지를 다시 하지 않는다.
+    """
+    seen = _install_window_detector(monkeypatch)
+    a = _old_zone_rig(tmp_path, "continuous")
+    a.feed(_OLD_ZONE_BARS)
+    assert len(a.signal_rows()) == 1  # 오래된 존에서 실제로 체결된다(공허한 비교가 아니다).
+
+    b = _old_zone_rig(tmp_path, "restarted")
+    seen.clear()
+    b.feed(_OLD_ZONE_BARS[:1])
+    assert seen == [24, _OLD_LOOKBACK]
+    b.restart()
+    assert seen == [24, _OLD_LOOKBACK, _OLD_LOOKBACK]
+    b.feed(_OLD_ZONE_BARS[1:])
+    _assert_equivalent(a, b)
+    a.close()
+    b.close()
+
+
+def test_restart_recovers_zones_an_old_snapshot_forgot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """오래된 존이 빠진 옛 스냅샷이면 긴 창으로 한 번 다시 찾고, 다음 재시작부터는 안 찾는다."""
+    seen = _install_window_detector(monkeypatch)
+    a = _old_zone_rig(tmp_path, "continuous")
+    a.feed(_OLD_ZONE_BARS)
+
+    b = _old_zone_rig(tmp_path, "restarted")
+    b.feed(_OLD_ZONE_BARS[:1])
+    _forget_old_zones(b)
+    seen.clear()
+    b.restart()
+    assert seen == [24, _OLD_LOOKBACK]
+    b.runner.poll_once()  # 되찾은 상태를 저장한다.
+    seen.clear()
+    b.restart()
+    assert seen == [_OLD_LOOKBACK]
+    b.feed(_OLD_ZONE_BARS[1:])
+    _assert_equivalent(a, b)
+    a.close()
+    b.close()
+
+
+def test_gap_in_the_old_part_does_not_discard_the_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """긴 창의 옛 구간에 구멍이 있으면 오래된 존만 포기하고, 나머지는 예전처럼 복원한다."""
+    seen = _install_window_detector(monkeypatch)
+    b = _old_zone_rig(tmp_path, "restarted")
+    b.feed(_OLD_ZONE_BARS[:1])
+    _forget_old_zones(b)
+    conn = sqlite3.connect(b.db)
+    with conn:
+        conn.execute("DELETE FROM ohlcv WHERE timeframe = ? AND open_time = ?", (_TF, 8 * _H))
+    conn.close()
+    seen.clear()
+    b.restart()
+    assert seen == [_OLD_LOOKBACK]
+    snap = b.engine_state.load(_SYMBOL, _TF)
+    assert snap is not None and snap.memory_days == 0  # 구멍을 메운 뒤 다시 찾게 표시를 안 남긴다.
     b.close()
 
 

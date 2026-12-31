@@ -137,6 +137,11 @@ _ARM_K_BARS = 80
 _ARM_BTC_SYMBOL = "BTC/USDT:USDT"
 
 
+def _discontinuity(window: pd.DataFrame, timeframe: str) -> str | None:
+    """확정봉 창의 구멍 요약(없으면 None)."""
+    return window_gap_summary([int(t) for t in window["open_time"].tolist()], timeframe)
+
+
 class ZoneLimitPaperRunner:
     """저장소를 폴링해 존-지정가 주문을 상시 관리하는 페이퍼 러너."""
 
@@ -202,6 +207,9 @@ class ZoneLimitPaperRunner:
         #: 오래된 존 기억의 시작(WAN-451): 시리즈를 **처음** 먹일 때만 이 일수만큼의 확정봉으로
         #: 탐지해 몇 년 된 존까지 세운다(그 뒤는 `lookback_bars` 창 + 엔진 기억). 0이면 예전 그대로.
         self._bootstrap_days = bootstrap_days
+        #: 시리즈 → 존 대장이 며칠치에서 시작했나(WAN-481). 스냅샷에 실어, 오래된 존이 빠진
+        #: 대장을 복원할 때만 긴 창으로 다시 찾는다.
+        self._memory_days: dict[Series, int] = {}
         self._notifier = notifier
         #: 알림 발송 결과 추적기(WAN-351) — 상태 파일의 「마지막 알림」(마지막 **성공** 발송)·
         #: 모드(드라이런·꺼짐)·실패 수의 출처. 안 주면 알림기의 추적기를 쓴다.
@@ -409,6 +417,7 @@ class ZoneLimitPaperRunner:
         window = closed_all
         if cutoff_open_time is not None:
             window = closed_all[closed_all["open_time"] <= cutoff_open_time]
+        bootstrap = key not in self._last_htf
         window = window.tail(self._window_bars(symbol, timeframe))
         if window.empty:
             return []
@@ -429,8 +438,29 @@ class ZoneLimitPaperRunner:
             self._note_gap_skip(symbol, timeframe, gaps, summary)
             return None
         self._resolve_gap_skip(key)
-        events = self._engine.on_htf_bars(symbol, timeframe, window)
+        if bootstrap:
+            events = self._start_zone_memory(symbol, timeframe, window)
+        else:
+            events = self._engine.on_htf_bars(symbol, timeframe, window)
         self._last_htf[key] = last_time
+        return events
+
+    def _start_zone_memory(
+        self, symbol: str, timeframe: str, window: pd.DataFrame
+    ) -> list[EngineEvent]:
+        """긴 창으로 존 대장을 세우고, 곧바로 평소 창을 한 번 더 먹인다(WAN-481).
+
+        스냅샷은 「평소 창으로 다시 못 찾는 존」만 존 자체를 싣는다(엔진의 `carried` 표식). 그
+        표식은 평소 창을 먹일 때 붙으므로, 긴 창만 먹이고 두면 다음 상위TF 봉이 닫힐 때까지
+        (1h면 최대 1시간, 1d면 하루) 오래된 존이 스냅샷에 없다 — 그 사이에 재시작하면 전부
+        잊었다(2026-10-16 첫 가동 직후 재시작 두 번). 마지막 봉이 같은 창이라 탭·무효화는 안
+        바뀌고, 시딩도 평소와 같은 길이가 된다.
+        """
+        events = self._engine.on_htf_bars(symbol, timeframe, window)
+        if len(window) > self._lookback_bars:
+            events += self._engine.on_htf_bars(symbol, timeframe, window.tail(self._lookback_bars))
+        covered = len(window) * timeframe_to_ms(timeframe) // 86_400_000
+        self._memory_days[(symbol, timeframe)] = min(self._bootstrap_days, covered)
         return events
 
     def _window_bars(self, symbol: str, timeframe: str) -> int:
@@ -564,6 +594,7 @@ class ZoneLimitPaperRunner:
                 continue
             self._last_htf.pop(key, None)
             self._last_substep.pop(key, None)
+            self._memory_days.pop(key, None)
             self._htf_tail_cache.pop(key, None)
             if self._engine_state is not None:
                 self._engine_state.delete(*key)
@@ -984,6 +1015,11 @@ class ZoneLimitPaperRunner:
         존 대장·시딩·ATR을 재구성한 뒤 세션 상태·대기 주문을 되살린다. 따라잡기 재생
         자체는 첫 `poll_series`가 한다(복원된 1분봉 커서부터 이어 소비).
 
+        확정 창은 평소 창(`lookback_bars`)이고 그 밖의 오래된 존은 스냅샷이 싣고 온다. 다만
+        스냅샷의 대장이 설정(`bootstrap_days`)보다 짧은 이력에서 시작했으면(WAN-481 이전
+        스냅샷 = 0) 긴 창으로 다시 찾아 잊은 존을 되찾는다 — 이력이 다 있으면 그 한 번으로 끝난다
+        (다음 스냅샷에 표시가 남는다).
+
         복원된 주문의 장부 행은 기동 시 재시작 폐기/만료 재평가에서 **제외**해야 한다 —
         호출부(`run_zone_limit_runner`)가 반환 집합을 `expire_stale_pending`·
         `discard_stale_pending`에 넘긴다.
@@ -1008,21 +1044,9 @@ class ZoneLimitPaperRunner:
                 )
                 self._engine_state.delete(symbol, timeframe)
                 continue
-            # 복원 창도 꼬리만 로드한다(WAN-313) — 앵커는 스냅샷 시점(end_ms) 기준이라
-            # 아래 `<= last_htf_time` 필터 + tail(lookback)이 전체 로드와 같은 창을 낸다.
-            start = self._store.tail_window_start(
-                symbol, timeframe, bars=self._lookback_bars, end_ms=snap.last_htf_time
-            )
-            if start is None:
-                df = self._store.load(symbol, timeframe)
-            else:
-                df = self._store.load(symbol, timeframe, start_ms=start)
-            closed_all = df[df["closed"].astype(bool)] if not df.empty else df
-            window = closed_all
-            if not closed_all.empty:
-                window = closed_all[closed_all["open_time"] <= snap.last_htf_time].tail(
-                    self._lookback_bars
-                )
+            memory_ready = snap.memory_days >= self._bootstrap_days
+            bars = self._lookback_bars if memory_ready else self._window_bars(symbol, timeframe)
+            window = self._restore_window(symbol, timeframe, snap.last_htf_time, bars)
             if window.empty or int(window["open_time"].iloc[-1]) != snap.last_htf_time:
                 _logger.warning(
                     "%s %s: 저장소에 스냅샷 시점의 확정봉이 없어 복원하지 않습니다"
@@ -1032,9 +1056,19 @@ class ZoneLimitPaperRunner:
                 )
                 self._engine_state.delete(symbol, timeframe)
                 continue
-            discontinuity = window_gap_summary(
-                [int(t) for t in window["open_time"].tolist()], timeframe
-            )
+            discontinuity = _discontinuity(window, timeframe)
+            if discontinuity is not None and len(window) > self._lookback_bars:
+                # 긴 창의 옛 구간에만 구멍이 있으면 예전처럼 평소 창으로 복원한다 — 오래된 존을
+                # 되찾으려다 멀쩡한 상태까지 버리지 않는다. 표시가 안 남아 다음 재시작에 다시 본다.
+                _logger.warning(
+                    "%s %s: 긴 창에 구멍이 있어 오래된 존을 되찾지 못했습니다(%s, WAN-481)",
+                    symbol,
+                    timeframe,
+                    discontinuity,
+                )
+                window = window.tail(self._lookback_bars)
+                memory_ready = True
+                discontinuity = _discontinuity(window, timeframe)
             if discontinuity is not None:
                 _logger.warning(
                     "%s %s: 복원 창에 구멍이 있어 복원하지 않습니다(%s — 지표가 조용히"
@@ -1045,7 +1079,11 @@ class ZoneLimitPaperRunner:
                 )
                 self._engine_state.delete(symbol, timeframe)
                 continue
-            self._engine.on_htf_bars(symbol, timeframe, window)
+            if memory_ready:
+                self._engine.on_htf_bars(symbol, timeframe, window)
+                self._memory_days[key] = snap.memory_days
+            else:
+                self._start_zone_memory(symbol, timeframe, window)
             self._last_htf[key] = snap.last_htf_time
             snap = self._reconcile_with_journal(symbol, timeframe, snap)
             orders = self._engine.restore_series(symbol, timeframe, snap)
@@ -1059,6 +1097,23 @@ class ZoneLimitPaperRunner:
                 len(orders),
             )
         return restored
+
+    def _restore_window(
+        self, symbol: str, timeframe: str, last_htf_time: int, bars: int
+    ) -> pd.DataFrame:
+        """스냅샷 시점(`last_htf_time`)까지의 확정봉 `bars`개.
+
+        꼬리만 로드한다(WAN-313) — 앵커가 스냅샷 시점 기준이라 전체 로드와 같은 창이 나온다.
+        """
+        start = self._store.tail_window_start(symbol, timeframe, bars=bars, end_ms=last_htf_time)
+        if start is None:
+            df = self._store.load(symbol, timeframe)
+        else:
+            df = self._store.load(symbol, timeframe, start_ms=start)
+        if df.empty:
+            return df
+        closed = df[df["closed"].astype(bool)]
+        return closed[closed["open_time"] <= last_htf_time].tail(bars)
 
     def _reconcile_with_journal(
         self, symbol: str, timeframe: str, snap: SeriesStateSnapshot
@@ -1097,7 +1152,10 @@ class ZoneLimitPaperRunner:
             symbol, timeframe, last_htf_time=last_htf, saved_ms=self._now_ms()
         )
         if snap is not None:
-            self._engine_state.save(symbol, timeframe, snap)
+            days = self._memory_days.get((symbol, timeframe), 0)
+            self._engine_state.save(
+                symbol, timeframe, snap.model_copy(update={"memory_days": days})
+            )
 
     # -- 스냅샷 --------------------------------------------------------------
 

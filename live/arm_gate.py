@@ -51,6 +51,7 @@ from backtest import wan424_stoch_ob_arm as a424
 from backtest import wan436_stoch_crowd_rules as w
 from backtest import wan439_crash_size_layer as c
 from backtest.run import parse_date_ms
+from backtest.sweep import timeframe_to_ms
 from backtest.wan169_leverage_book import run_cells
 from common.timefmt import format_kst
 from data.storage import OhlcvStore
@@ -144,6 +145,27 @@ class Canon:
     trades: dict[Key, w.PlacedTrade]
     decisions: dict[Key, str]
     """팔 후보마다 정본 판정(진입 · 몰림 건너뜀 · 칸에 포지션)."""
+    unclosed: frozenset[Key] = frozenset()
+    """탭된 상위TF 봉이 `cap`까지 안 닫힌 후보 — 정본은 닫힌 봉에서만 탭을 찾으므로 데이터가
+    `cap`에서 끝나면 이 후보를 아예 못 만든다. 장부와 맞댈 때 양쪽에서 뺀다(WAN-481)."""
+
+
+def tap_bar_close(tap_ms: int, timeframe: str) -> int:
+    """탭 시각이 든 상위TF 봉이 닫히는 시각(1w 봉은 월요일 00:00 UTC에 시작한다)."""
+    tf_ms = timeframe_to_ms(timeframe)
+    if timeframe == "1w":
+        return rebalance_at(tap_ms) + tf_ms
+    return tap_ms - tap_ms % tf_ms + tf_ms
+
+
+def first_window_start(replay_from: int, timeframe: str, lookback_bars: int) -> int:
+    """러너가 이 TF를 처음 볼 때 읽는 창의 시작 — `ZoneLimitPaperRunner._window_bars`와 같은 규칙.
+
+    2년치와 `lookback_bars`봉 가운데 긴 쪽이다. 1500봉이면 8h까지는 2년치가, 12h(750일)·1d·1w는
+    봉 수가 길다.
+    """
+    bars_ms = lookback_bars * timeframe_to_ms(timeframe)
+    return max(0, replay_from - max(MEMORY_DAYS * DAY, bars_ms))
 
 
 def canon(
@@ -153,20 +175,40 @@ def canon(
     jobs: int,
     *,
     members_at: Callable[[int], frozenset[str]] | None = None,
+    lookback_bars: int | None = None,
 ) -> Canon:
     """정본 팔 — 재생 시작 뒤에 탭된 후보만(라이브가 보는 것과 같다).
 
     `members_at`(진입 시각 → 그 주 목록)를 주면 정본 `apply_rotation`처럼 목록 밖 후보를 처음부터
     뺀다(몰림 신호 수도 남은 후보로 센다). 안 주면 `symbols` 전부가 매주 목록이다(관문의 고정 목록).
+
+    `lookback_bars`(WAN-481)를 주면 탐지 시작을 TF마다 러너의 첫 창과 맞춘다(`first_window_start`).
+    안 주면 모든 TF가 2년 전부터다(관문 — 재생 데이터도 거기서 시작한다).
+
+    끝은 `cap`이 든 날까지다 — `run_cells`가 날짜만 받아서, `cap`이 자정이 아니면 다음 자정을 준다
+    (그냥 자르면 마지막 날의 후보가 통째로 빠진다). `cap` 뒤의 체결은 `build_entries`가 막는다.
     """
-    payloads = run_cells(
-        list(symbols),
-        tuple(ARM_TIMEFRAMES),
-        start=_day(replay_from - MEMORY_DAYS * DAY),
-        end=_day(cap),
-        jobs=jobs,
-        **a424.base_cell_kwargs(),
-    )
+    starts: dict[str, list[str]] = {}
+    for tf in ARM_TIMEFRAMES:
+        begin = (
+            replay_from - MEMORY_DAYS * DAY
+            if lookback_bars is None
+            else first_window_start(replay_from, tf, lookback_bars)
+        )
+        starts.setdefault(_day(begin), []).append(tf)
+    cells = {
+        (p.symbol, p.timeframe): p
+        for start, tfs in starts.items()
+        for p in run_cells(
+            list(symbols),
+            tuple(tfs),
+            start=start,
+            end=_day(cap + DAY - 1),
+            jobs=jobs,
+            **a424.base_cell_kwargs(),
+        )
+    }
+    payloads = [cells[(harness.normalize_symbol(s), tf)] for s in symbols for tf in ARM_TIMEFRAMES]
     store = OhlcvStore(harness.DB_PATH)
     try:
         entries = [
@@ -201,7 +243,12 @@ def canon(
         )
         for e in entries
     }
-    return Canon(signals, trades, decisions)
+    unclosed = frozenset(
+        (e.symbol, e.timeframe, int(e.cand.entry_time))
+        for e in entries
+        if tap_bar_close(int(e.cand.trigger_time), e.timeframe) > cap
+    )
+    return Canon(signals, trades, decisions, unclosed)
 
 
 # ---------------------------------------------------------------------------

@@ -7,14 +7,17 @@
 2. **거래** — 진입 시각 · 진입가 · 2배 손절가 · 크기 배율(`entry_size_scale`) · 청산 시각 · 사유
 
 를 하나씩 맞댄다. 정본은 **실제 주간 목록**(`universe_rotations`)을 쓰고, 페이퍼가 시작한 뒤에 탭된
-후보만 쓴다(러너는 그 전의 탭을 못 봤다).
+후보만 쓴다(러너는 그 전의 탭을 못 봤다). 존을 찾기 시작하는 날은 TF마다 러너의 첫 창과 같고,
+끝은 1분봉 끝까지다. 기간 끝에 아직 안 닫힌 상위TF 봉에서 탭된 체결은 양쪽에서 뺀다 — 정본은 닫힌
+봉에서만 탭을 찾는다(WAN-481).
 
 어긋남이 나오면 원인 후보를 붙인다: **러너 공백**(가동 세션 사이 48시간 넘는 틈 — 따라잡기 한도를
 넘어 그 사이 주문이 폐기됐다) · 그 밖은 **데이터 또는 로직**(데이터가 나중에 고쳐졌거나(백필
 복구) 규칙이 갈라졌다). 재생 대조(`live.arm_gate`)를 같은 기간에 돌리면 둘을 가른다.
 
 ⚠️ **서버에서 돌리지 않는다** — 정본 후보 생성이 2년치 탐지라 2코어 서버에서는 몇 시간이 걸리고
-러너와 코어를 다툰다. 서버 DB를 내려받아 로컬에서 `--db`로 돌린다(로컬 M1 약 30분). 읽기 전용이다.
+러너와 코어를 다툰다. 서버 DB를 내려받아 로컬에서 `--db`로 돌린다. 대상 DB는 읽기만 하고, 쓸 봉만
+임시 폴더에 복사해 돈다.
 
 재현: `uv run alphablock arm-parity --db ~/Downloads/ohlcv.db`.
 """
@@ -31,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common.timefmt import format_kst
+from config.settings import Settings
 from data.universe import rebalance_at
 from data.universe_pool import UniverseStore
 from live import arm_gate as g
@@ -39,6 +43,8 @@ DAY = 86_400_000
 MINUTE = 60_000
 #: 러너 따라잡기 한도(시간) 기본값 — 이보다 긴 공백은 대기 주문이 폐기된다(WAN-306).
 CATCHUP_HOURS = 48
+#: 기간 시작 앞에 더 복사하는 1분봉(일) — 기간 첫 순간이 든 1w 봉과 폭락 층의 BTC 이력을 덮는다.
+MINUTE_MARGIN_DAYS = 10
 
 
 @dataclass(frozen=True)
@@ -52,6 +58,8 @@ class Ledger:
     """러너가 안 돈 구간(따라잡기 한도를 넘는 것만)."""
     pre_session: int = 0
     """기간 시작 **전에 탭된** 주문이 기간 안에 체결된 것 — 양쪽에서 뺀 개수(아래 `read_ledger`)."""
+    unclosed: frozenset[g.Key] = frozenset()
+    """탭된 상위TF 봉이 기간 끝까지 안 닫힌 체결 — 양쪽에서 뺀다(`arm_gate.Canon.unclosed`)."""
 
 
 def _connect(db: Path) -> sqlite3.Connection:
@@ -90,6 +98,15 @@ def read_ledger(db: Path, *, since: int | None, until: int | None) -> Ledger:
                 (start, start),
             )
         }
+        unclosed = frozenset(
+            (str(r[0]), str(r[1]), int(r[2]))
+            for r in conn.execute(
+                "SELECT symbol, timeframe, fill_ms, placed_ms FROM live_limit_orders"
+                " WHERE status = 'filled' AND placed_ms >= ? AND fill_ms < ?",
+                (start, end),
+            )
+            if g.tap_bar_close(int(r[3]), str(r[1])) > end
+        )
         signals = {
             (str(r[0]), str(r[1]), int(r[2]), float(r[3]), float(r[4]))
             for r in conn.execute(
@@ -97,7 +114,7 @@ def read_ledger(db: Path, *, since: int | None, until: int | None) -> Ledger:
                 " WHERE counted = 1 AND fill_ms >= ? AND fill_ms < ?",
                 (start, end),
             )
-            if (str(r[0]), str(r[1]), int(r[2])) not in pre_session
+            if (str(r[0]), str(r[1]), int(r[2])) not in pre_session | unclosed
         }
         scales: dict[g.Key, float] = {}
         dispositions: dict[g.Key, str] = {}
@@ -146,8 +163,9 @@ def read_ledger(db: Path, *, since: int | None, until: int | None) -> Ledger:
             )
     finally:
         conn.close()
-    trades = [t for t in trades if (t.symbol, t.timeframe, t.entry_time) not in pre_session]
-    return Ledger(start, end, signals, trades, dispositions, gaps, len(pre_session))
+    left_out = pre_session | unclosed
+    trades = [t for t in trades if (t.symbol, t.timeframe, t.entry_time) not in left_out]
+    return Ledger(start, end, signals, trades, dispositions, gaps, len(pre_session), unclosed)
 
 
 def weekly_members(db: Path, since: int, until: int) -> dict[int, frozenset[str]]:
@@ -164,15 +182,28 @@ def weekly_members(db: Path, since: int, until: int) -> dict[int, frozenset[str]
 
 
 @contextlib.contextmanager
-def db_workdir(db: Path) -> Iterator[None]:
-    """정본 파이프라인은 시세를 상대 경로 `data/ohlcv.db`로 읽는다 — 그 자리에 대상 DB를 건다.
+def db_workdir(db: Path, symbols: Sequence[str], since: int, until: int) -> Iterator[None]:
+    """정본 파이프라인은 시세를 상대 경로 `data/ohlcv.db`로 읽는다 — 그 자리에 쓸 봉만 복사한다.
+
+    상위TF는 전 이력, 1분봉은 기간 시작 `MINUTE_MARGIN_DAYS`일 전부터다. 기간 전에 탭된 후보는
+    어차피 버리므로 그 전의 1분봉은 결과를 안 바꾼다. 다 읽으면 1d·1w 칸이 몇 년치 1분봉을
+    워커마다 올려 메모리가 모자란다(WAN-481 합성 시세 실측: 2350일 한 칸 2.5GB → 0.26GB · 기간 뒤
+    후보는 똑같다).
+    몰림·폭락 판정이 BTC를 읽으므로 BTC는 목록에 없어도 복사한다.
 
     엔진 코드(경로 인자)를 고치지 않는다 — 고치면 후보 캐시 지문이 통째로 바뀐다(WAN-394). 병렬
     워커는 작업 디렉터리를 물려받는다.
     """
     with tempfile.TemporaryDirectory(prefix="arm-parity-") as d:
         (Path(d) / "data").mkdir()
-        (Path(d) / "data" / "ohlcv.db").symlink_to(db.resolve())
+        g.make_clipped_db(
+            db.resolve(),
+            Path(d) / "data" / "ohlcv.db",
+            sorted({*symbols, "BTC/USDT:USDT"}),
+            0,
+            since - MINUTE_MARGIN_DAYS * DAY,
+            until,
+        )
         old = Path.cwd()
         os.chdir(d)
         try:
@@ -222,13 +253,23 @@ def run(db: Path, *, since: int | None, until: int | None, jobs: int) -> Report:
     def members_at(ms: int) -> frozenset[str]:
         return members.get(rebalance_at(ms), frozenset())
 
-    with db_workdir(db):
-        cn = g.canon(symbols, ledger.since, ledger.until, jobs, members_at=members_at)
-    report.sig_canon = {s for s in cn.signals if ledger.since <= s[2] < ledger.until}
+    with db_workdir(db, symbols, ledger.since, ledger.until):
+        cn = g.canon(
+            symbols,
+            ledger.since,
+            ledger.until,
+            jobs,
+            members_at=members_at,
+            lookback_bars=int(Settings.model_fields["live_signal_lookback_bars"].default),
+        )
+    report.sig_canon = {
+        s for s in cn.signals if ledger.since <= s[2] < ledger.until and s[:3] not in cn.unclosed
+    }
     report.decisions = cn.decisions
+    trades = {k: t for k, t in cn.trades.items() if k not in cn.unclosed}
     report.checks = [
         open_trade_ok(c, ledger.until)
-        for c in g.compare_trades(cn.trades, ledger.trades, ledger.since, ledger.until)
+        for c in g.compare_trades(trades, ledger.trades, ledger.since, ledger.until)
     ]
     report.seconds = time.monotonic() - t0
     return report
@@ -254,6 +295,11 @@ def render(report: Report) -> str:
         lines.append(
             f"- 기간 시작 전에 탭된 주문의 체결 {led.pre_session}건은 양쪽에서 뺐다"
             "(러너 첫 기동이 형성 중인 상위TF 봉부터 소비한다 — 정본은 기간 뒤 탭만 쓴다)"
+        )
+    if led.unclosed:
+        lines.append(
+            f"- 기간 끝에 아직 안 닫힌 상위TF 봉에서 탭된 체결 {len(led.unclosed)}건은"
+            " 양쪽에서 뺐다(정본은 닫힌 봉에서만 탭을 찾는다 — 봉이 닫힌 뒤 다시 돌리면 비교된다)"
         )
     if led.gaps:
         lines.append(f"- ⚠️ 따라잡기 한도({CATCHUP_HOURS}시간)를 넘는 러너 공백 {len(led.gaps)}개")
