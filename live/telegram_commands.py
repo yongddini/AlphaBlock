@@ -1,8 +1,9 @@
-"""텔레그램 「/잔고」 언제든 조회 — `getUpdates` 롱폴링 · 읽기 전용 (WAN-457 §2).
+"""텔레그램 「/잔고」 · 「/월별」 언제든 조회 — `getUpdates` 롱폴링 · 읽기 전용 (WAN-457).
 
 사용자 결정(2026-10-19): *「텔레그램을 통해서 잔고 현황을 볼 수 있게 해줘」*. `/잔고`(또는
 `/balance`)를 보내면 하루 요약(§1)과 같은 포맷으로 **그 시각 기준** 지갑 현황을 답한다
-(`paper.wallet_summary.build_balance_reply`).
+(`paper.wallet_summary.build_balance_reply`). `/월별`(또는 `/monthly`)은 달마다의 수익률을 답한다
+(`paper.monthly_returns.build_monthly_reply`).
 
 ## 어디서 도나 — 페이퍼 러너 안의 데몬 스레드
 
@@ -18,7 +19,7 @@
 ## 보안
 
 설정된 `ALPHABLOCK_TELEGRAM_CHAT_ID`에서 온 메시지에만 답한다. 다른 대화방의 명령은 **답하지 않고
-로그만** 남긴다. 명령은 읽기 전용 하나뿐이다 — 매매·설정을 바꾸는 명령은 만들지 않는다(금지).
+로그만** 남긴다. 명령은 읽기 전용 조회 둘뿐이다 — 매매·설정을 바꾸는 명령은 만들지 않는다(금지).
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ _API_BASE = "https://api.telegram.org"
 
 #: 답하는 명령 — 전부 읽기 전용.
 BALANCE_COMMANDS: frozenset[str] = frozenset({"/잔고", "/balance"})
+MONTHLY_COMMANDS: frozenset[str] = frozenset({"/월별", "/monthly"})
 #: 롱폴링 대기(초). HTTP 타임아웃은 이것보다 길어야 한다.
 DEFAULT_POLL_TIMEOUT_S = 25
 #: 이보다 오래된 명령은 답하지 않는다(러너가 죽어 있던 동안 쌓인 옛 「/잔고」에 뒤늦게 답하지 않게).
@@ -80,11 +82,11 @@ def parse_command(text: str) -> str | None:
     if not words:
         return None
     head = words[0].split("@", 1)[0].lower()
-    return head if head in BALANCE_COMMANDS else None
+    return head if head in BALANCE_COMMANDS | MONTHLY_COMMANDS else None
 
 
 class TelegramCommandPoller:
-    """`getUpdates`로 「/잔고」를 받아 답한다(읽기 전용 · 허용된 대화방만)."""
+    """`getUpdates`로 「/잔고」 · 「/월별」을 받아 답한다(읽기 전용 · 허용된 대화방만)."""
 
     def __init__(
         self,
@@ -93,6 +95,7 @@ class TelegramCommandPoller:
         chat_id: str,
         reply_builder: Callable[[int], str],
         send: Callable[[str], bool],
+        monthly_builder: Callable[[int], str] | None = None,
         fetch: Fetch | None = None,
         now_ms: Callable[[], int] | None = None,
         poll_timeout_s: int = DEFAULT_POLL_TIMEOUT_S,
@@ -103,6 +106,7 @@ class TelegramCommandPoller:
         self._url = f"{_API_BASE}/bot{bot_token}/getUpdates"
         self._chat_id = str(chat_id).strip()
         self._reply_builder = reply_builder
+        self._monthly_builder = monthly_builder
         self._send = send
         self._fetch = fetch or urllib_fetch
         self._now_ms = now_ms or (lambda: int(time.time() * 1000))
@@ -181,11 +185,16 @@ class TelegramCommandPoller:
             age_s = now // 1000 - sent_s
             _logger.info("오래된 명령이라 답하지 않음(WAN-457): %s (%d초 전)", command, age_s)
             return None
+        name, builder = "잔고", self._reply_builder
+        if command in MONTHLY_COMMANDS:
+            if self._monthly_builder is None:
+                return None
+            name, builder = "월별 수익률", self._monthly_builder
         try:
-            reply = self._reply_builder(now)
+            reply = builder(now)
         except Exception as exc:  # noqa: BLE001 — 조회 실패도 답은 한다(조용히 삼키지 않는다).
-            _logger.exception("잔고 조회 실패(WAN-457)")
-            reply = f"⚠️ 잔고 조회 실패: {exc}"
+            _logger.exception("%s 조회 실패(WAN-457)", name)
+            reply = f"⚠️ {name} 조회 실패: {exc}"
         self._send(reply)
         return reply
 

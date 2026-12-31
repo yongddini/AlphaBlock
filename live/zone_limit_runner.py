@@ -112,6 +112,7 @@ from live.runtime_state import DataGapSkip, PendingOrderSnapshot, RuntimeStateSt
 from live.telegram_commands import TelegramCommandPoller
 from live.tsmom_runner import TsmomRebalancer
 from live.zone_limit_notifier import ZoneLimitNotifier
+from paper.monthly_returns import build_monthly_reply
 from paper.tsmom_ledger import TsmomLedgerStore
 from paper.wallet_summary import build_balance_reply, build_daily_wallet_summary
 from strategy import stoch, tsmom
@@ -1315,7 +1316,7 @@ def build_paper_recorder(
 
 
 def start_balance_commands(settings: Settings) -> TelegramCommandPoller | None:
-    """「/잔고」 조회 스레드를 띄운다(WAN-457 §2). 텔레그램 미설정·꺼짐이면 None.
+    """「/잔고」 · 「/월별」 조회 스레드를 띄운다(WAN-457 §2). 텔레그램 미설정·꺼짐이면 None.
 
     매매 루프와 공유하는 것이 없다 — 답은 DB를 읽기 전용으로 새로 읽어 만들고(러너 메모리 객체를
     다른 스레드에서 만지지 않는다), 폴링·조회·전송 실패는 스레드 안에서 로그로 끝난다.
@@ -1333,10 +1334,15 @@ def start_balance_commands(settings: Settings) -> TelegramCommandPoller | None:
         reply_builder=lambda now_ms: build_balance_reply(
             settings.db_path, initial_equity=settings.paper_equity, now_ms=now_ms
         ),
+        monthly_builder=lambda now_ms: build_monthly_reply(
+            settings.db_path, initial_equity=settings.paper_equity, now_ms=now_ms
+        ),
         send=lambda text: client.send_message(text, parse_mode=None),
     )
     poller.start()
-    _logger.info("「/잔고」 조회 켜짐(WAN-457) — getUpdates 롱폴링 · 허용 대화방만 · 읽기 전용")
+    _logger.info(
+        "「/잔고」 · 「/월별」 조회 켜짐(WAN-457) — getUpdates 롱폴링 · 허용 대화방만 · 읽기 전용"
+    )
     return poller
 
 
