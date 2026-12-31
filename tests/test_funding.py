@@ -336,8 +336,10 @@ def test_backfill_all_resumes_from_last(store: FundingRateStore) -> None:
     )
     assert results[SYMBOL] == 5  # 신규 5개만
     assert store.count() == 10
-    # 첫 호출 since 가 마지막 저장 봉 다음(+1)이어야 한다.
-    assert exchange.history_calls[0][0] == (T0 + 4 * EIGHT_H) + 1
+    # 첫 호출 since 는 마지막 저장분의 다음 1분이다(+1ms면 그 정산을 또 받는다 · WAN-427).
+    last = T0 + 4 * EIGHT_H
+    since = exchange.history_calls[0][0]
+    assert since is not None and last < since <= last + 60_000
 
 
 # --------------------------------------------------------------------------- #
