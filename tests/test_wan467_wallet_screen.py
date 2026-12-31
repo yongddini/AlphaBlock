@@ -12,9 +12,19 @@ from pathlib import Path
 
 import pytest
 
+from config.settings import Settings
+from live.telegram_commands import TelegramCommandPoller
+from live.zone_limit_runner import start_balance_commands
+from paper.monthly_returns import build_monthly_reply, monthly_returns
 from paper.store import PaperTradeStore
 from paper.tsmom_ledger import EquityMark, RebalanceRow, TsmomLedgerStore
-from paper.wallet_summary import _price, _signed, build_balance_reply, read_wallet_snapshot
+from paper.wallet_summary import (
+    _price,
+    _signed,
+    annualized,
+    build_balance_reply,
+    read_wallet_snapshot,
+)
 from strategy.tsmom import DAY_MS
 from tests import test_wan457_wallet_summary as ws
 
@@ -128,7 +138,7 @@ def test_balance_screen_is_the_one_the_user_chose(tmp_path: Path) -> None:
             " ├ 확정  $10,115.18  (+1.15%)",
             " └ 미확정  −$53.80  내일 09:00 정산 때 확정",
             "",
-            "📊 시작 이후 누적",
+            "📊 시작 이후 누적 (76일)",
             " · 스토캐스틱 팔(급락 매수)  −$803.39 (28건)",
             " · 추세추종  +$918.57",
             "",
@@ -214,3 +224,200 @@ def test_missing_stop_and_target_are_said_not_invented(tmp_path: Path) -> None:
 )
 def test_price_digits_follow_the_size_of_the_price(value: float, text: str) -> None:
     assert _price(value) == text
+
+
+# -- §2 월별 수익률 · 연수익률 ------------------------------------------------------
+
+
+def _utc(*ymd: int) -> int:
+    return int(datetime(*ymd, tzinfo=UTC).timestamp() * 1000)  # type: ignore[misc, arg-type]
+
+
+def _trade(conn: sqlite3.Connection, exit_ms: int, pnl: float) -> None:
+    conn.execute(
+        "INSERT INTO paper_trades (symbol, timeframe, direction, entry_time, entry_price,"
+        " exit_time, exit_price, reason, gross_pct, fee_pct, funding_pct, net_pct, realized_pnl)"
+        " VALUES ('X/USDT:USDT', '1h', 'bull', ?, 1, ?, 1, 'time_exit', 0, 0, 0, 0, ?)",
+        (exit_ms - HOUR, exit_ms, pnl),
+    )
+
+
+def _three_months(tmp_path: Path) -> tuple[Path, dict[str, float]]:
+    """10월 팔 −100 · 11월 추세추종 +300, 팔 평가 +50 · 12월 그 포지션 청산 +80, 숏 미정산 −20."""
+    db = tmp_path / "ohlcv.db"
+    PaperTradeStore(db).close()
+    asset = "BTC/USDT:USDT"
+    with TsmomLedgerStore(db) as ledger:
+        for executed, qty, settled in (
+            (STARTED, 0.0, 0.0),
+            (_utc(2026, 11, 20), 0.0, 310.0),
+            (SETTLED, -0.01, 0.0),
+        ):
+            ledger.append(
+                RebalanceRow(
+                    asset=asset,
+                    as_of_ms=executed - DAY_MS,
+                    executed_ms=executed,
+                    price=90_000.0,
+                    prev_price=None,
+                    signal=0.0,
+                    annual_vol=0.5,
+                    weight=0.0,
+                    equity_basis=10_000.0,
+                    target_notional=0.0,
+                    prev_qty=0.0,
+                    new_qty=qty,
+                    traded_notional=0.0,
+                    settled_pnl=settled,
+                    funding=6.0 if settled else 0.0,
+                    cost=4.0 if settled else 0.0,
+                )
+            )
+        for mark in (
+            EquityMark(STARTED, 10_000.0, 0.0, 0),
+            EquityMark(_utc(2026, 11, 1), 9_900.0, 0.0, 0),
+            EquityMark(_utc(2026, 12, 1), 10_200.0, 50.0, 1),
+            EquityMark(SETTLED, 10_280.0, 0.0, 0),
+        ):
+            ledger.record_mark(mark)
+    conn = sqlite3.connect(db)
+    _trade(conn, _utc(2026, 10, 20), -100.0)
+    _trade(conn, _utc(2026, 12, 2), 80.0)
+    conn.commit()
+    conn.close()
+    return db, {asset: 92_000.0}
+
+
+def test_months_add_up_and_engine_shares_match_the_total(tmp_path: Path) -> None:
+    db, live = _three_months(tmp_path)
+    snap = read_wallet_snapshot(
+        db,
+        initial_equity=10_000.0,
+        at_ms=NOW,
+        price_at=lambda s, _t: live.get(s),
+        live_engine_c=True,
+    )
+    rows = monthly_returns(db, snap)
+    assert [r.arm for r in rows] == pytest.approx([-100.0, 50.0, 30.0])  # 30 = 80 확정 − 평가 50
+    assert [r.trend for r in rows] == pytest.approx([0.0, 300.0, -20.0])
+    for r in rows:
+        assert r.arm + r.trend + r.residual == pytest.approx(r.total) and r.residual == 0.0
+    # 달을 이으면 「/잔고」의 총자산이 된다(더하기로도, 곱하기로도).
+    now_total = snap.equity + (snap.engine_c_unsettled or 0.0)
+    assert now_total == pytest.approx(10_260.0)
+    assert 10_000.0 + sum(r.total for r in rows) == pytest.approx(now_total)
+    chained = 10_000.0
+    for r in rows:
+        chained *= 1.0 + r.total / r.before_equity
+    assert chained == pytest.approx(now_total)
+
+
+def test_monthly_screen(tmp_path: Path) -> None:
+    db, live = _three_months(tmp_path)
+    before = db.read_bytes()
+    reply = build_monthly_reply(
+        db, initial_equity=10_000.0, now_ms=NOW, price_at=lambda s, _t: live.get(s)
+    )
+    assert reply == "\n".join(
+        [
+            "🗓 월별 수익률 · 12/31 12:38",
+            "",
+            "2026년 12월 (지금까지)  +0.10% (+$10.00)",
+            " · 스토캐스틱 팔 +0.29% · 추세추종 −0.20%",
+            "",
+            "2026년 11월  +3.54% (+$350.00)",
+            " · 스토캐스틱 팔 +0.51% · 추세추종 +3.03%",
+            "",
+            "2026년 10월 (10/16 09:00부터)  −1.00% (−$100.00)",
+            " · 스토캐스틱 팔 −1.00% · 추세추종 +0.00%",
+            "",
+            "시작 이후 76일  +2.60% (+$260.00)",
+            " · 스토캐스틱 팔 −0.20% · 추세추종 +2.80%",
+            " · 연수익률은 90일이 지나면 나와요 (01/14부터)",
+            "",
+            "한 달은 1일 09:00 정산부터 다음 달 1일 09:00 정산까지예요.",
+        ]
+    )
+    assert db.read_bytes() == before  # 읽기 전용
+
+
+def test_month_without_a_settlement_is_not_invented(tmp_path: Path) -> None:
+    """12월 1일 09:00 기록이 없으면(러너 정지) 11월은 마지막 기록까지로 자르고 날짜를 적는다."""
+    db, live = _three_months(tmp_path)
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "UPDATE paper_equity_marks SET mark_ms = ? WHERE mark_ms = ?",
+        (_utc(2026, 11, 28), _utc(2026, 12, 1)),
+    )
+    conn.commit()
+    conn.close()
+    reply = build_monthly_reply(
+        db, initial_equity=10_000.0, now_ms=NOW, price_at=lambda s, _t: live.get(s)
+    )
+    assert "2026년 11월 (11/28 09:00까지)  +3.54%" in reply
+    assert "2026년 12월 (11/28 09:00부터 지금까지)  +0.10%" in reply
+
+
+def test_monthly_reply_on_an_empty_db(tmp_path: Path) -> None:
+    missing = tmp_path / "none.db"
+    assert "아직 기록이 없어요" in build_monthly_reply(missing, initial_equity=1.0, now_ms=NOW)
+    assert not missing.exists()
+
+
+def test_yearly_rate_appears_only_after_ninety_days(tmp_path: Path) -> None:
+    assert annualized(300.0, 10_000.0, 89) is None
+    assert annualized(300.0, 10_000.0, 365) == pytest.approx(0.03)
+    assert annualized(300.0, 10_000.0, 90) == pytest.approx(1.03 ** (365 / 90) - 1)
+    assert annualized(-10_000.0, 10_000.0, 120) is None  # 바닥난 자본은 환산하지 않는다
+
+    db, live = _real_wallet(tmp_path, arm_pnls=[-803.39 / 28] * 28)
+    assert "연수익률" not in _reply(db, live)  # 76일
+    day90 = STARTED + 90 * DAY_MS
+    reply = _reply(db, live, now=day90)
+    assert "📊 시작 이후 누적 (90일)" in reply
+    assert " · 연수익률(90일 기준)  합계 +2.51% · 스토캐스틱 팔 −28.80% · 추세추종 +39.99%" in reply
+    monthly = build_monthly_reply(
+        db, initial_equity=10_000.0, now_ms=day90, price_at=lambda s, _t: live.get(s)
+    )
+    assert "연수익률(90일 기준)  합계 +2.51%" in monthly
+
+
+def test_poller_answers_monthly_and_balance_separately() -> None:
+    sent: list[str] = []
+
+    def send(text: str) -> bool:
+        sent.append(text)
+        return True
+
+    def update(text: str) -> dict[str, object]:
+        return {"message": {"chat": {"id": 1}, "text": text, "date": NOW // 1000}}
+
+    def boom(_: int) -> str:
+        raise RuntimeError("DB 잠김")
+
+    poller = TelegramCommandPoller(
+        bot_token="t",
+        chat_id="1",
+        reply_builder=lambda _: "잔고답",
+        monthly_builder=lambda _: "월별답",
+        send=send,
+        now_ms=lambda: NOW,
+    )
+    for text in ("/월별", "/monthly@Bot", "/잔고"):
+        poller.handle_update(update(text))
+    assert sent == ["월별답", "월별답", "잔고답"]
+    poller._monthly_builder = boom  # noqa: SLF001
+    assert poller.handle_update(update("/월별")) == "⚠️ 월별 수익률 조회 실패: DB 잠김"
+
+
+def test_runner_wires_both_commands_to_the_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, _ = _real_wallet(tmp_path, arm_pnls=[-10.0])
+    monkeypatch.setattr(TelegramCommandPoller, "start", lambda self: None)  # 네트워크 없이
+    poller = start_balance_commands(
+        Settings(telegram_bot_token="t", telegram_chat_id="1", db_path=str(db), paper_equity=10_000)
+    )
+    assert poller is not None and poller._monthly_builder is not None  # noqa: SLF001
+    assert poller._reply_builder(NOW).startswith("💰 지갑 · 12/31 12:38")  # noqa: SLF001
+    assert poller._monthly_builder(NOW).startswith("🗓 월별 수익률 · 12/31 12:38")  # noqa: SLF001

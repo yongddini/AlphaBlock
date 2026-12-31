@@ -58,6 +58,8 @@ RESIDUAL_DISPLAY_EPS = 0.005
 
 #: 팔 평가손익이 확정되는 때 — 추세추종과 달리 매일 정산하지 않는다.
 _ARM_SETTLES = "청산할 때 확정"
+#: 이만큼 지나야 연수익률(연환산)을 보인다 — 짧은 기간의 연환산은 크게 부풀거나 꺼진다(WAN-467 §2).
+ANNUALIZE_MIN_DAYS = 90
 
 PriceAt = Callable[[str, int], float | None]
 """`(심볼, 시각 ms) -> 그 시각 직전 1분봉 종가 | None`."""
@@ -232,6 +234,21 @@ class WalletSnapshot:
                 return None
             total += value
         return total
+
+    @property
+    def elapsed_days(self) -> int | None:
+        """장부 첫 기록부터 지금까지 지난 날(내림). 기록이 없으면 None."""
+        return None if self.started_ms is None else (self.at_ms - self.started_ms) // DAY_MS
+
+    @property
+    def arm_gain(self) -> float:
+        """시작 이후 팔이 총자산에 더한 돈(실현 + 평가손익)."""
+        return self.arm_realized_total + self.arm_unrealized
+
+    @property
+    def trend_gain(self) -> float:
+        """시작 이후 추세추종이 총자산에 더한 돈(정산 + 이후 평가손익 · 가격이 없으면 정산만)."""
+        return self.engine_c_total + (self.engine_c_unsettled or 0.0)
 
     def as_mark(self) -> EquityMark:
         """이 스냅샷을 `EquityMark` 모양으로 — 「직전 평가 대비 변화」 계산에 쓴다."""
@@ -549,14 +566,45 @@ def _tf(timeframe: str) -> str:
     return timeframe if unit is None else f"{timeframe[:-1]}{unit}"
 
 
+def annualized(gain: float, initial: float, days: int) -> float | None:
+    """`days`일 동안 번 돈을 1년 기준으로 환산한 수익률(CAGR · 0.1 = 10%).
+
+    `ANNUALIZE_MIN_DAYS`보다 짧거나 자본이 바닥나면 None — 환산하지 않는다.
+    """
+    if days < ANNUALIZE_MIN_DAYS or initial <= 0 or initial + gain <= 0:
+        return None
+    return float((1.0 + gain / initial) ** (365.0 / days) - 1.0)
+
+
+def annualized_line(snapshot: WalletSnapshot) -> str | None:
+    """연수익률 한 줄(합계 · 엔진별 · 「N일 기준」). 아직 짧으면 None."""
+    days = snapshot.elapsed_days
+    if days is None or days < ANNUALIZE_MIN_DAYS:
+        return None
+    parts = []
+    for name, gain in (
+        ("합계", snapshot.arm_gain + snapshot.trend_gain),
+        ("스토캐스틱 팔", snapshot.arm_gain),
+        ("추세추종", snapshot.trend_gain),
+    ):
+        rate = annualized(gain, snapshot.initial_equity, days)
+        parts.append(f"{name} {'-' if rate is None else _pct(rate, 1.0)}")
+    return f"연수익률({days}일 기준)  {' · '.join(parts)}"
+
+
 def _cumulative_lines(snapshot: WalletSnapshot) -> list[str]:
     """시작 이후 엔진별 누적(WAN-467) — 두 줄의 합 + 초기 자본 = 실현 잔고."""
-    return [
-        "📊 시작 이후 누적",
+    days = snapshot.elapsed_days
+    lines = [
+        "📊 시작 이후 누적" + ("" if days is None else f" ({days}일)"),
         f" · 스토캐스틱 팔(급락 매수)  {_signed(snapshot.arm_realized_total)}"
         f" ({snapshot.arm_closed}건)",
         f" · 추세추종  {_signed(snapshot.engine_c_total)}",
     ]
+    yearly = annualized_line(snapshot)
+    if yearly is not None:
+        lines.append(f" · {yearly}")
+    return lines
 
 
 def _total_lines(
