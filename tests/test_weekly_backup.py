@@ -75,7 +75,8 @@ class _Server:
             path.mkdir()
         self.calls.touch()
         self.shim("systemctl", _FAKE_SYSTEMCTL)
-        self.shim("uv", "#!/usr/bin/env bash\nexit 0\n")  # settle 은 따로 잰다
+        # settle 은 따로 잰다. 호출은 systemctl 과 같은 곳에 남겨 순서를 볼 수 있게 한다.
+        self.shim("uv", '#!/usr/bin/env bash\necho "uv $*" >> "$CALLS"\n')
         self.db = self.data / "ohlcv.db"
         conn = sqlite3.connect(self.db)
         try:
@@ -105,6 +106,7 @@ class _Server:
             "ALPHABLOCK_DB": str(self.db),
             "ALPHABLOCK_BACKUP_RETRY_SECONDS": "0",
             "ALPHABLOCK_BACKUP_COPY_TIMEOUT": "2s",
+            "ALPHABLOCK_BACKUP_NOTIFY_TIMEOUT": "1s",
             "UNITS": str(self.units),
             "FAILS": str(self.fails),
             "CALLS": str(self.calls),
@@ -219,8 +221,30 @@ def test_corrupt_source_never_pushes_out_the_good_copy(server: _Server) -> None:
 def test_full_disk_is_refused_before_anything_stops(server: _Server) -> None:
     server.shim("df", '#!/usr/bin/env bash\necho h\necho "d 1 1 1000 1% /"\n')
     assert not server.run_unit()
-    assert not [c for c in server.calls.read_text().splitlines() if c.startswith("stop")]
+    calls = server.calls.read_text().splitlines()
+    assert not [c for c in calls if c.startswith("stop")]
+    # 시작하지도 않은 백업을 「시작」이라고 알리지 않는다(실패 메시지만 간다).
+    assert not [c for c in calls if c.endswith("weekly_backup_report start")]
     assert _OLD in server.backups()
+
+
+@_needs_cli
+def test_start_is_announced_once_before_anything_stops(server: _Server) -> None:
+    assert server.run_unit()
+    calls = server.calls.read_text().splitlines()
+    starts = [i for i, c in enumerate(calls) if c.endswith("weekly_backup_report start")]
+    stops = [i for i, c in enumerate(calls) if c.startswith("stop")]
+    assert len(starts) == 1
+    assert starts[0] < min(stops)
+
+
+@_needs_cli
+@pytest.mark.parametrize("body", ["exit 1", "exec sleep 30"], ids=["fails", "hangs"])
+def test_start_notice_never_blocks_the_backup(server: _Server, body: str) -> None:
+    server.shim("uv", f'#!/usr/bin/env bash\n[[ "$*" == *" start" ]] || exit 0\n{body}\n')
+    assert server.run_unit()
+    assert _OLD not in server.backups()
+    assert server.running() == {*_CORE, *_TIMERS}
 
 
 @_needs_cli
@@ -305,6 +329,35 @@ def _message(state: Path, db: Path, *, result: str, down: tuple[str, ...] = ()) 
         now_ms=1_798_585_200_000,
         is_active=lambda unit: unit not in down,
     )
+
+
+class _FakeTelegram:
+    def __init__(self, ok: bool) -> None:
+        self.ok = ok
+        self.sent: list[tuple[str, str | None]] = []
+
+    def send_message(self, text: str, *, parse_mode: str | None = "Markdown") -> bool:
+        self.sent.append((text, parse_mode))
+        return self.ok
+
+
+@pytest.mark.parametrize(("ok", "code"), [(True, 0), (False, 1)])
+def test_start_command_sends_one_plain_message(
+    monkeypatch: pytest.MonkeyPatch, ok: bool, code: int
+) -> None:
+    client = _FakeTelegram(ok)
+    monkeypatch.setattr(report, "build_telegram_client", lambda _settings: client)
+    assert report.main(["start"]) == code
+    [(text, parse_mode)] = client.sent
+    assert text.startswith("⏳ 주간 DB 백업 시작")
+    assert parse_mode is None
+
+
+def test_start_command_says_when_telegram_is_not_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(report, "build_telegram_client", lambda _settings: None)
+    assert report.main(["start"]) == 2
 
 
 def test_success_message_names_the_new_and_removed_copy(tmp_path: Path) -> None:

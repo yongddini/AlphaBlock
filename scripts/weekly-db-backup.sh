@@ -5,6 +5,7 @@
 # 백업 자체(임시 이름 → 검증 → 최종 이름)는 scripts/db-backup.sh 가 그대로 맡는다(WAN-318 §4).
 #
 #   preflight      멈추기 **전에** DB·sqlite3·빈 공간을 본다. 여기서 실패하면 아무것도 안 멈춘다.
+#                  통과하면 「백업 시작」 텔레그램을 보낸다(못 보내도 백업은 그대로 간다).
 #   pause          수집기·러너·점검 타이머를 멈춘다. 멈추기 전에 「돌던 것」만 적어 둔다.  [root]
 #   copy           db-backup.sh 로 사본을 뜬다(30분 상한).
 #   resume-core    적어 둔 수집기·러너를 다시 켠다.                                        [root]
@@ -30,6 +31,7 @@ DB="${ALPHABLOCK_DB:-data/ohlcv.db}"
 STATE_DIR="${RUNTIME_DIRECTORY:-}"
 COPY_TIMEOUT="${ALPHABLOCK_BACKUP_COPY_TIMEOUT:-30m}"
 RETRY_SECONDS="${ALPHABLOCK_BACKUP_RETRY_SECONDS:-5}"
+NOTIFY_TIMEOUT="${ALPHABLOCK_BACKUP_NOTIFY_TIMEOUT:-60s}"
 
 CORE_UNITS="alphablock-collector.service alphablock-live.service"
 TIMER_UNITS="alphablock-watch.timer alphablock-doctor.timer alphablock-doctor-light.timer"
@@ -88,6 +90,16 @@ preflight() {
         return 1
     fi
     log "사전 점검 통과(빈 공간 $(( free / 1024 / 1024 ))MB)"
+    announce_start
+}
+
+# 결과 메시지는 다 끝나야 가서, 그동안은 도는 중인지 알 길이 없었다(사용자 지적 2026-12-31).
+# 유닛에 단계를 더하지 않고 여기서 부르는 이유: 이미 설치한 서버는 git pull 만으로 반영된다.
+# 알림은 백업보다 덜 중요하다 — 실패해도, 매달려도(상한 뒤 강제 종료) 백업을 막지 않는다.
+announce_start() {
+    timeout --kill-after=5s "$NOTIFY_TIMEOUT" \
+        uv run -- python -m scripts.weekly_backup_report start \
+        || log "시작 알림을 보내지 못했습니다(종료 코드 $?) — 백업은 계속합니다."
 }
 
 pause() {

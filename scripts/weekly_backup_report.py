@@ -1,5 +1,7 @@
-"""주간 DB 백업의 「기다리기」와 「결과 알림」 (alphablock-backup.service 전용).
+"""주간 DB 백업의 「시작 알림」·「기다리기」·「결과 알림」 (alphablock-backup.service 전용).
 
+* `start` — 서비스를 멈추기 직전에 「백업 시작」을 텔레그램으로 보낸다. 종료 코드는 `report` 와
+  같지만, 부르는 쪽(`weekly-db-backup.sh`)이 실패를 무시한다(알림이 백업을 막지 않게).
 * `settle` — 수집기·러너를 다시 켠 뒤, 워치가 보낼 경고가 없어질 때까지 최대 5분 기다린다.
   판정은 워치와 **같은 함수**(`evaluate_alerts`)를 쓴다. 워치 상태 파일은 건드리지 않는다.
 * `report` — 결과를 텔레그램으로 보낸다. 성공·실패 모두 보낸다(조용한 실패 금지, WAN-318 §4).
@@ -153,13 +155,35 @@ def build_message(
     return "\n".join(lines)
 
 
+def build_start_message(now_ms: int) -> str:
+    """서비스를 멈추기 직전에 보내는 평문 메시지."""
+    return "\n".join(
+        (
+            f"⏳ 주간 DB 백업 시작 · {format_kst_zoned(now_ms)}",
+            "수집기·러너가 몇 분 멈췄다가 저절로 다시 켜져요.",
+            "새 백업 검사까지 끝나면 결과를 다시 보낼게요.",
+        )
+    )
+
+
+def _send(message: str) -> int:
+    client = build_telegram_client(get_settings())
+    if client is None:
+        _logger.error("텔레그램 미설정(ALPHABLOCK_TELEGRAM_*) — 알림을 보낼 곳이 없습니다.")
+        return WATCH_TELEGRAM_UNCONFIGURED
+    # 파일 이름의 밑줄이 서식으로 읽히지 않게 평문으로 보낸다(WAN-321 §2).
+    return WATCH_OK if client.send_message(message, parse_mode=None) else WATCH_DELIVERY_FAILED
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     use_kst_logging()
     logging.basicConfig(level=logging.INFO, format=kst_log_format())
-    if args not in (["settle"], ["report"]):
-        print("사용법: python -m scripts.weekly_backup_report settle|report", file=sys.stderr)
+    if args not in (["start"], ["settle"], ["report"]):
+        print("사용법: python -m scripts.weekly_backup_report start|settle|report", file=sys.stderr)
         return 2
+    if args == ["start"]:
+        return _send(build_start_message(int(time.time() * 1000)))
 
     settings = get_settings()
     if args == ["settle"]:
@@ -174,12 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         now_ms=int(time.time() * 1000),
     )
     _logger.info("백업 결과:\n%s", message)
-    client = build_telegram_client(settings)
-    if client is None:
-        _logger.error("텔레그램 미설정(ALPHABLOCK_TELEGRAM_*) — 결과를 보낼 곳이 없습니다.")
-        return WATCH_TELEGRAM_UNCONFIGURED
-    # 파일 이름의 밑줄이 서식으로 읽히지 않게 평문으로 보낸다(WAN-321 §2).
-    return WATCH_OK if client.send_message(message, parse_mode=None) else WATCH_DELIVERY_FAILED
+    return _send(message)
 
 
 if __name__ == "__main__":
