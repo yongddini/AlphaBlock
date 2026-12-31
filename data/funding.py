@@ -16,7 +16,7 @@ import math
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal, Protocol
@@ -41,6 +41,27 @@ DEFAULT_LIMIT = 1000
 # 바이낸스 무기한 선물 펀딩 정산 간격(8시간, 하루 3회). 정산 시각은 UTC 00:00/08:00/
 # 16:00으로 8시간 경계(에폭 기준 interval의 배수)에 정렬된다. 커버리지 계산에 쓴다.
 FUNDING_INTERVAL_MS = 8 * 3_600_000
+
+#: 같은 정산의 예측 행과 확정 행을 같은 것으로 묶는 해상도(ms). 거래소 이력 API는 정산
+#: 시각보다 **1~5ms 늦은** 타임스탬프를 주고(WAN-422 PM 진단) 예측 행은 정각이라, 받은 그대로
+#: 저장하면 기본키 `(symbol, funding_time)`로는 둘이 다른 행이 된다. 1분 버킷이면 둘이 같은
+#: 정산으로 묶이고, 정산 간격(1h/4h/8h)보다 훨씬 작아 서로 다른 정산이 섞일 일은 없다.
+#: 저장(`settlement_time_ms`)과 읽기(`pick_settled`)가 **같은 버킷**을 쓴다(WAN-427).
+SETTLEMENT_MATCH_MS = 60_000
+
+_HOUR_MS = 3_600_000
+
+
+def settlement_time_ms(funding_time: int) -> int:
+    """거래소가 몇 ms 늦게 준 정산 시각을 **정각**으로 맞춘다(WAN-427).
+
+    정각에서 1분(`SETTLEMENT_MATCH_MS`) 안쪽으로 늦은 값만 정각으로 내린다. 그 밖의 값은
+    우리가 모르는 모양이므로 건드리지 않는다. 같은 1분 버킷 안에서만 움직이므로 정산을
+    짝짓는 결과(`pick_settled`)는 바뀌지 않는다.
+    """
+    minute = funding_time - funding_time % SETTLEMENT_MATCH_MS
+    return minute if minute % _HOUR_MS == 0 else funding_time
+
 
 Direction = Literal["long", "short"]
 
@@ -99,7 +120,8 @@ _COLUMNS = [
 class FundingRateStore:
     """펀딩비를 저장·조회하는 SQLite 래퍼.
 
-    `(symbol, funding_time)`을 기본키로 두고 UPSERT하므로 재수집/중복이 무해하다.
+    `(symbol, funding_time)`을 기본키로 두고 UPSERT하므로 재수집/중복이 무해하다. 정산 시각은
+    저장할 때 정각으로 맞춘다(`_storage_time`, WAN-427).
     컨텍스트 매니저로 사용할 수 있다::
 
         with FundingRateStore("data/ohlcv.db") as store:
@@ -129,13 +151,38 @@ class FundingRateStore:
         self.close()
 
     def upsert_rates(self, rates: Iterable[FundingRate]) -> int:
-        """펀딩비들을 UPSERT하고 처리한 행 수를 반환한다."""
-        rows = [r.as_row() for r in rates]
+        """펀딩비들을 UPSERT하고 처리한 행 수를 반환한다.
+
+        거래소 이력은 정각보다 1~5ms 늦은 시각을 준다. 그대로 넣으면 정각에 있는 예측 행과
+        키가 달라 UPSERT가 닿지 않고 한 정산이 두 행으로 쌓인다. 그래서 시각을 정각으로 맞춰
+        넣는다(WAN-427) — 확정이 예측을 실제로 덮는다.
+        """
+        rows = [
+            replace(r, funding_time=self._storage_time(r.symbol, r.funding_time)).as_row()
+            for r in rates
+        ]
         if not rows:
             return 0
         with self._conn:  # 트랜잭션 자동 커밋/롤백
             self._conn.executemany(_UPSERT, rows)
         return len(rows)
+
+    def _storage_time(self, symbol: str, funding_time: int) -> int:
+        """이 정산을 저장할 키(`funding_time`) — 정각, 단 옛 확정 행이 있으면 그 행의 시각.
+
+        🚨 WAN-427 이전에 저장한 확정 행은 `정각+1~5ms` 키로 남아 있다. 전 구간 재백필이 같은
+        정산을 정각 키로 또 넣으면 **확정이 둘**이 되고, 확정을 전부 세는 백테스트가 펀딩을
+        두 번 문다. 그래서 그 정산의 확정 행이 이미 있으면 그 행을 갱신한다(옛 키는 안 옮긴다).
+        """
+        exact = settlement_time_ms(funding_time)
+        if exact % _HOUR_MS != 0:
+            return exact  # 정각 정산으로 보이지 않는 값은 받은 그대로 둔다.
+        row = self._conn.execute(
+            "SELECT MIN(funding_time) FROM funding_rate WHERE symbol = ? AND is_predicted = 0 "
+            "AND funding_time >= ? AND funding_time < ?",
+            (symbol, exact, exact + SETTLEMENT_MATCH_MS),
+        ).fetchone()
+        return exact if row[0] is None else int(row[0])
 
     def last_funding_time(self, symbol: str, *, confirmed_only: bool = True) -> int | None:
         """해당 심볼의 가장 최근 `funding_time`. 없으면 None.
@@ -485,7 +532,13 @@ def backfill_funding_all(
 
     for symbol in symbols:
         last = store.last_funding_time(symbol, confirmed_only=True)
-        since = last + 1 if last is not None else default_since
+        # 다음 1분부터 — 저장 키는 정각인데 거래소 시각은 몇 ms 늦어서, `last + 1`이면 이미
+        # 가진 정산을 매 주기 다시 받아 온다(WAN-427).
+        since = (
+            (last // SETTLEMENT_MATCH_MS + 1) * SETTLEMENT_MATCH_MS
+            if last is not None
+            else default_since
+        )
         results[symbol] = backfill_funding_symbol(
             exchange,
             store,
@@ -535,11 +588,20 @@ def catch_up_confirmed(
 # 비용 헬퍼
 # --------------------------------------------------------------------------- #
 
-#: 같은 정산의 예측 행과 확정 행을 같은 것으로 묶는 해상도(ms). 거래소 이력 API는 정산
-#: 시각보다 **1~5ms 늦은** 타임스탬프를 주고(WAN-422 PM 진단) 예측 행은 정각이라, 기본키
-#: `(symbol, funding_time)`로는 둘이 다른 행이 된다. 1분 버킷이면 둘이 같은 정산으로
-#: 묶이고, 정산 간격(4h/8h)보다 훨씬 작아 서로 다른 정산이 섞일 일은 없다.
-SETTLEMENT_MATCH_MS = 60_000
+
+def pick_settled(rows: Sequence[FundingRate]) -> list[FundingRate]:
+    """정산마다 한 행만 고른다 — 확정 우선, 확정이 없으면 예측(`settled_funding_rates`의 규칙).
+
+    한 심볼의 행만 넘겨야 한다. 중복 청소(`scripts.funding_dedupe`)도 「지워도 같은 값을
+    고르는가」를 이 함수로 확인한다 — 규칙이 두 벌이면 그 확인이 뜻을 잃는다.
+    """
+    confirmed_buckets = {r.funding_time // SETTLEMENT_MATCH_MS for r in rows if not r.is_predicted}
+    picked = [
+        r
+        for r in rows
+        if not r.is_predicted or r.funding_time // SETTLEMENT_MATCH_MS not in confirmed_buckets
+    ]
+    return sorted(picked, key=lambda r: r.funding_time)
 
 
 def settled_funding_rates(
@@ -566,14 +628,9 @@ def settled_funding_rates(
     그래서 비용 계산에는 `include_predicted=True`로 넘겨야 한다(여기서 이미 정산 단위로
     골랐다).
     """
-    rows = store.get_rates(symbol, start_ms=start_ms, end_ms=end_ms, include_predicted=True)
-    confirmed_buckets = {r.funding_time // SETTLEMENT_MATCH_MS for r in rows if not r.is_predicted}
-    picked = [
-        r
-        for r in rows
-        if not r.is_predicted or r.funding_time // SETTLEMENT_MATCH_MS not in confirmed_buckets
-    ]
-    return sorted(picked, key=lambda r: r.funding_time)
+    return pick_settled(
+        store.get_rates(symbol, start_ms=start_ms, end_ms=end_ms, include_predicted=True)
+    )
 
 
 def cumulative_funding_cost(

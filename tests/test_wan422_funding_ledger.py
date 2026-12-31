@@ -137,14 +137,19 @@ def test_ledger_counts_each_settlement_once_when_both_rows_exist(
 ) -> None:
     """확정(+1~5ms)과 예측(정각)이 둘 다 남은 정산은 **확정으로 한 번만** 센다.
 
-    기본키가 1ms 차로 두 행을 만들어도(PM 진단 · §3-a는 별건) 이중 계상하지 않는다 —
-    그리고 두 값이 다르면 **확정값**을 쓴다.
+    기본키가 1ms 차로 두 행을 만들어도(PM 진단) 이중 계상하지 않는다 — 그리고 두 값이 다르면
+    **확정값**을 쓴다. 새 저장은 정각으로 맞춰 한 행이 되므로(WAN-427), 그 전에 쌓인 DB의 모양을
+    SQL로 직접 심는다 — 저장을 거치면 이 테스트가 짝짓기를 안 보게 된다.
     """
     rows = []
     for k in range(3):
         rows.append(_predicted(BASE + k * H8, rate=0.009))  # 예측은 틀린 값
         rows.append(_confirmed(BASE + k * H8, late_ms=k + 1))  # 확정이 이긴다
-    funding_store.upsert_rates(rows)
+    with funding_store._conn as conn:
+        conn.executemany(
+            "INSERT INTO funding_rate VALUES (?, ?, ?, ?, ?, ?)", [r.as_row() for r in rows]
+        )
+    assert funding_store.count(SYMBOL) == 6
     funding_pct, _ = _round_trip(db_path, funding_store)
     assert funding_pct == pytest.approx(0.3)
 
@@ -208,8 +213,8 @@ def test_status_is_stale_when_confirmed_stops_even_with_fresh_predicted(
     # 표시는 그대로 최신(예측) 행이다 — 점검 항목을 줄인 게 아니다.
     assert fresh.is_predicted is True
     assert fresh.funding_time == now + H8 // 2
-    assert fresh.confirmed_funding_time == BASE + 1
-    assert fresh.lag_ms == now - (BASE + 1)
+    assert fresh.confirmed_funding_time == BASE  # 저장이 정각으로 맞춘다(WAN-427)
+    assert fresh.lag_ms == now - BASE
 
 
 def test_status_is_ok_when_confirmed_is_recent(funding_store: FundingRateStore) -> None:
@@ -318,7 +323,7 @@ def test_refresh_loop_accumulates_confirmed_history_without_restart(
     )
     confirmed = [r for r in funding_store.get_rates(SYMBOL, include_predicted=False)]
     assert len(confirmed) == 3
-    assert funding_store.last_funding_time(SYMBOL, confirmed_only=True) == BASE + 2 * H8 + 2
+    assert funding_store.last_funding_time(SYMBOL, confirmed_only=True) == BASE + 2 * H8
 
 
 def test_refresh_loop_opt_out_keeps_old_boot_only_behaviour(
