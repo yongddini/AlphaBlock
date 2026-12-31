@@ -12,7 +12,12 @@ import pytest
 from config.settings import Settings
 from live.telegram_commands import TelegramCommandPoller, parse_command
 from live.zone_limit_runner import start_balance_commands
-from paper.wallet_summary import build_balance_reply, read_latest_mark, read_wallet_snapshot
+from paper.wallet_summary import (
+    _signed,
+    build_balance_reply,
+    read_latest_mark,
+    read_wallet_snapshot,
+)
 from strategy import tsmom
 from tests import test_wan457_wallet_summary as ws
 
@@ -177,7 +182,9 @@ def test_run_loop_survives_failures_and_stops() -> None:
         tc._BACKOFF_BASE_S = original
 
 
-def test_balance_reply_matches_ledger_and_labels_engine_c_as_reference(tmp_path: Path) -> None:
+def test_balance_reply_matches_ledger_and_keeps_unsettled_trend_out_of_confirmed(
+    tmp_path: Path,
+) -> None:
     rig = ws._Rig(tmp_path)
     rig.day_one_then_arm_then_day_two()
     mark = rig.ledger.marks()[-1]
@@ -190,12 +197,12 @@ def test_balance_reply_matches_ledger_and_labels_engine_c_as_reference(tmp_path:
 
     reply = build_balance_reply(rig.db, initial_equity=ws.INITIAL, now_ms=now)
     snap = read_wallet_snapshot(rig.db, initial_equity=ws.INITIAL, at_ms=now, live_engine_c=True)
-    # 「정산 기준 자본」 == 같은 시각 장부 값(실현 = 지갑 자본, 평가손익은 같은 가격).
+    # 「확정」 == 실현 잔고 = 지갑 자본. 장부 값은 실현 + 팔 평가손익(같은 가격).
     assert snap.realized == pytest.approx(rig.wallet.equity, abs=1e-6)
-    assert f"정산 기준 자본 ${snap.equity:,.2f}" in reply
-    # DOGE 가격이 마지막 평가와 같다 → 정산 기준 자본 == 그 장부 mark(엔진 C 움직임 0으로 보임).
+    assert f" ├ 확정  ${snap.realized:,.2f}  (" in reply
+    # DOGE 가격이 마지막 평가와 같다 → 장부 총자산 == 그 장부 mark(엔진 C 움직임 0으로 보임).
     assert snap.equity == pytest.approx(mark.equity, abs=1e-6)
-    # 엔진 C 정산 이후 움직임은 「참고」로 따로.
+    # 엔진 C 정산 이후 움직임은 「미확정」에 따로.
     unsettled = snap.engine_c_unsettled
     assert unsettled is not None and unsettled != 0.0
     holdings = [rig.ledger.holding(a) for a in tsmom.ASSETS]
@@ -204,10 +211,12 @@ def test_balance_reply_matches_ledger_and_labels_engine_c_as_reference(tmp_path:
         assert h is not None
         expected += h.qty * (h.price * 1.02 - h.price)
     assert unsettled == pytest.approx(expected)
-    assert "추세추종 정산 이후 평가손익(참고)" in reply
-    assert f"지금 평가 총액(참고) ${snap.equity + unsettled:,.2f}" in reply
+    assert f"     추세추종 {_signed(unsettled)}  내일 09:00 정산 때 확정" in reply
+    assert f"     스토캐스틱 팔 {_signed(snap.arm_unrealized)}  청산할 때 확정" in reply
+    assert f" └ 미확정  {_signed(snap.arm_unrealized + unsettled)}" in reply
+    assert f"총자산  ${snap.equity + unsettled:,.2f}  (시작 대비" in reply
     assert read_latest_mark(rig.db, now) == mark
-    assert "마지막 정산(" in reply
+    assert "📈 오늘 09:00 이후" in reply
 
 
 def test_runner_does_not_start_the_poller_without_telegram_or_when_disabled() -> None:

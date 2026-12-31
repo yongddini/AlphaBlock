@@ -169,7 +169,7 @@ def test_total_equals_the_ledger_mark_and_breakdown_sums_to_the_change(tmp_path:
         "SELECT equity FROM paper_equity_marks WHERE mark_ms = ?", (mark.mark_ms,)
     ).fetchone()[0]
     conn.close()
-    assert f"평가 포함 총자산 ${stored:,.2f}" in summary
+    assert f"총자산  ${stored:,.2f}  (시작 대비" in summary
 
     # 2) 내역의 합 == 변화(정확히) · 정상 운영에서 잔차 ≈ 0.
     change = wallet_change(rig.db, current=mark, previous=prev, initial_equity=INITIAL)
@@ -202,12 +202,12 @@ def test_realized_balance_matches_the_dashboard_formula(tmp_path: Path) -> None:
     assert arm_balance is not None
     dashboard_wallet = INITIAL + (arm_balance - INITIAL) + read_engine_c(rig.db).total_net_pnl
     assert snap.realized == pytest.approx(dashboard_wallet, abs=1e-9)
-    assert f"실현 잔고 ${snap.realized:,.2f} (대시보드와 같음)" in rig.sent[-1]
+    assert f" ├ 확정  ${snap.realized:,.2f}  (" in rig.sent[-1]
     # 그리고 지갑 자본(장부 mark.realized)과도 같다 — 두 엔진이 한 지갑을 쓴다.
     assert snap.realized == pytest.approx(mark.realized, abs=1e-6)
     # 포지션별 평가손익 합이 장부의 미실현과 같은 가격으로 계산된다.
     assert snap.equity == pytest.approx(mark.equity, abs=1e-6)
-    assert "DOGE 1h 롱 @ 0.2" in rig.sent[-1]
+    assert "DOGE 1시간봉 롱  $" in rig.sent[-1] and "진입 0.2 · 손절 0.19 (" in rig.sent[-1]
 
 
 def test_wallet_ledger_divergence_shows_up_as_residual_not_hidden(tmp_path: Path) -> None:
@@ -240,7 +240,7 @@ def test_reads_are_read_only(tmp_path: Path) -> None:
     empty = tmp_path / "empty.db"
     sqlite3.connect(empty).close()
     reply = build_balance_reply(empty, initial_equity=INITIAL, now_ms=T0)
-    assert "정산 기준 자본 $10,000.00" in reply
+    assert "총자산  $10,000.00  (시작 대비 +0.00%)" in reply and "미확정  없음" in reply
     conn = sqlite3.connect(empty)
     assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
     conn.close()

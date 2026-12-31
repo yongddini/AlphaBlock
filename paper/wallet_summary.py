@@ -16,13 +16,19 @@
   (`paper.tsmom_ledger.EquityMark`)와 **같은 정의**다 — 하루 요약은 그 장부 값을 그대로 찍는다.
 * **엔진 C 정산 이후 평가손익(참고)** — §2 전용. 보유 수량 × (최신 1분봉 종가 − 정산가). 엔진 C는
   하루 1번만 정산하므로 낮에 조회하면 그사이 BTC·ETH 움직임이 장부에 0으로 보인다 — 그래서 따로
-  계산해 **참고** 라벨을 붙인다. 장부에는 쓰지 않는다.
+  계산해 화면의 **미확정**에 넣는다. 장부에는 쓰지 않는다.
+
+## 화면 (WAN-467 · 사용자가 고른 모양)
+
+맨 위는 **총자산** 하나(= 확정 + 미확정)다. **확정** = 실현 잔고 · **미확정** = 팔 평가손익 +
+추세추종 정산 이후 평가손익. 0인 내역 줄은 숨기고, 가격이 없으면 지어내지 않고 빠졌다고 적는다.
+하루 요약과 「/잔고」가 같은 함수를 쓴다. 표시만 정하는 규칙이고 위 숫자의 정의는 그대로다.
 
 ## 내역 = 변화 (숫자 일치)
 
 두 평가 시점 A → B 사이의 총자산 변화를 팔 실현 · 팔 평가손익 변화 · 엔진 C(가격 / 펀딩 / 비용)로
-쪼갠다(WAN-459: 화면에는 **확정**(실현 잔고 변화)과 **평가 포함**(확정 + 팔 평가손익 변화 + 추세추종
-미정산 평가손익)을 나란히 낸다 — 추세추종은 하루 1번만 정산하므로 낮에는 확정이 거의 늘 0이다).
+쪼갠다. 화면의 「○○ 이후」는 **평가 포함**(확정 + 팔 평가손익 변화 + 추세추종 미정산 평가손익)이다 —
+추세추종은 하루 1번만 정산하므로 낮에는 확정이 거의 늘 0이다(WAN-459).
 실현 쪽 변화 중 장부 행으로 설명되지 않는 몫은 **잔차**로 따로 낸다(지우지 않는다). 정상이면
 0이고, 0이 아니면 그 자체가 경보다 — 시각 경계에 걸친 청산(평가 시각 뒤 같은 폴링에서 처리된 청산)
 이거나 지갑과 장부가 어긋났다는 뜻이다(WAN-367: 칼 같은 0과 마찬가지로 설명 안 되는 몫을 숨기지
@@ -34,19 +40,24 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from common.timefmt import format_kst
+from common.timefmt import format_kst_short, kst_day_key
 from paper.tsmom_ledger import EquityMark
 from strategy.models import OrderBlockDirection
+from strategy.tsmom import DAY_MS
 
 #: 평가가를 찾을 1분봉 창 — `live.tsmom_runner.TsmomRebalancer._last_price`와 같은 10분.
 DEFAULT_PRICE_WINDOW_MS = 10 * 60_000
 #: 이 이상이면 잔차 줄을 찍는다(달러). 부동소수 끝자리는 숨기고 센트 단위부터 보인다.
 RESIDUAL_DISPLAY_EPS = 0.005
+
+#: 팔 평가손익이 확정되는 때 — 추세추종과 달리 매일 정산하지 않는다.
+_ARM_SETTLES = "청산할 때 확정"
 
 PriceAt = Callable[[str, int], float | None]
 """`(심볼, 시각 ms) -> 그 시각 직전 1분봉 종가 | None`."""
@@ -121,6 +132,24 @@ class ArmPositionLine:
     entry_price: float
     mark_price: float | None
     """평가가(그 시각 직전 1분봉 종가). 없으면 None — 평가손익을 지어내지 않는다."""
+    stop_price: float | None = None
+    take_profit_price: float | None = None
+
+    @property
+    def notional(self) -> float:
+        """산 금액 = 수량 × 진입가."""
+        return self.quantity * self.entry_price
+
+    @property
+    def stop_loss_amount(self) -> float | None:
+        """손절가에 닿으면 잃는 돈(수수료 전) = 수량 × |진입가 − 손절가|. 손절가가 없으면 None.
+
+        보통 `open_positions.risk_amount`와 같다(수량을 그 금액에서 역산하므로). 명목 상한에 걸려
+        수량이 잘린 포지션만 다른데, 그때 실제로 잃는 돈은 이쪽이다.
+        """
+        if self.stop_price is None:
+            return None
+        return self.quantity * abs(self.entry_price - self.stop_price)
 
     @property
     def unrealized(self) -> float | None:
@@ -243,13 +272,21 @@ def read_wallet_snapshot(
             arm_total = float(s)
             arm_closed = int(n_pnl)
             legacy = int(n) - arm_closed
-        positions: list[tuple[str, str, str, float, float]] = []
+        positions: list[tuple[str, str, str, float, float, float | None, float | None]] = []
         if _has_table(conn, "open_positions"):
             positions = [
-                (str(a), str(b), str(c), float(d), float(e))
-                for a, b, c, d, e in conn.execute(
-                    "SELECT symbol, timeframe, direction, quantity, entry_price "
-                    "FROM open_positions ORDER BY symbol, timeframe"
+                (
+                    str(a),
+                    str(b),
+                    str(c),
+                    float(d),
+                    float(e),
+                    None if stop is None else float(stop),
+                    None if target is None else float(target),
+                )
+                for a, b, c, d, e, stop, target in conn.execute(
+                    "SELECT symbol, timeframe, direction, quantity, entry_price, stop_price, "
+                    "take_profit_price FROM open_positions ORDER BY symbol, timeframe"
                 ).fetchall()
             ]
         ec_total = 0.0
@@ -278,8 +315,10 @@ def read_wallet_snapshot(
             quantity=qty,
             entry_price=entry,
             mark_price=prices(sym, at_ms),
+            stop_price=stop,
+            take_profit_price=target,
         )
-        for sym, tf, direction, qty, entry in positions
+        for sym, tf, direction, qty, entry, stop, target in positions
     ]
     ec_lines = [
         EngineCLine(
@@ -467,7 +506,24 @@ def _signed(value: float) -> str:
 def _pct(value: float, base: float) -> str:
     if base <= 0:
         return "-"
-    return f"{(value / base) * 100.0:+.2f}%"
+    rounded = round(value / base * 100.0, 2)
+    if rounded == 0:
+        rounded = 0.0  # −0.00을 찍지 않는다.
+    return f"{'+' if rounded >= 0 else '−'}{abs(rounded):.2f}%"
+
+
+def _shows(value: float) -> bool:
+    """센트 단위로 0이 아닌가 — 0인 내역 줄은 화면에서 숨긴다(WAN-467 §3)."""
+    return round(value, 2) != 0
+
+
+def _when(ms: int, *, now_ms: int) -> str:
+    """`오늘 09:00` · `내일 09:00` · `어제 09:00`, 그 밖은 `MM/DD HH:MM`(KST)."""
+    text = format_kst_short(ms)
+    for days, name in ((0, "오늘"), (1, "내일"), (-1, "어제")):
+        if kst_day_key(ms) == kst_day_key(now_ms + days * DAY_MS):
+            return f"{name} {text.split(' ')[1]}"
+    return text
 
 
 def _short(symbol: str) -> str:
@@ -479,8 +535,18 @@ def _side(qty: float) -> str:
 
 
 def _price(value: float) -> str:
-    text = f"{value:,.8f}".rstrip("0").rstrip(".")
-    return text or "0"
+    """가격 크기에 맞춘 자릿수 — 유효숫자 5자리(56,411 · 3,142.2 · 0.78761 · 0.000012346)."""
+    if value <= 0:
+        return f"{value:g}"
+    decimals = max(0, 4 - math.floor(math.log10(value)))
+    text = f"{value:,.{decimals}f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _tf(timeframe: str) -> str:
+    """`15m` → `15분봉` · `4h` → `4시간봉` · `1d` → `1일봉` · `1w` → `1주봉`."""
+    unit = {"m": "분봉", "h": "시간봉", "d": "일봉", "w": "주봉"}.get(timeframe[-1:])
+    return timeframe if unit is None else f"{timeframe[:-1]}{unit}"
 
 
 def _cumulative_lines(snapshot: WalletSnapshot) -> list[str]:
@@ -493,130 +559,193 @@ def _cumulative_lines(snapshot: WalletSnapshot) -> list[str]:
     ]
 
 
-def _change_lines(change: WalletChange, *, label: str) -> list[str]:
-    """변화 한 줄(확정 · 평가 포함 나란히) + 내역 — 하루 요약과 「/잔고」가 같은 모양(WAN-459)."""
-    base = change.before_equity
-    marked = change.with_marks
-    marked_text = "가격 없음" if marked is None else f"{_signed(marked)} ({_pct(marked, base)})"
+def _total_lines(
+    *,
+    total: float,
+    confirmed: float,
+    initial: float,
+    pending: list[tuple[str, float, str]],
+) -> list[str]:
+    """맨 위 「총자산」 하나 + 확정 / 미확정. `pending` = (엔진, 평가손익, 언제 확정되나)."""
     lines = [
-        f"{label}: 확정 {_signed(change.confirmed)} ({_pct(change.confirmed, base)})"
-        f" · 평가 포함 {marked_text}"
+        f"총자산  {_usd(total)}  (시작 대비 {_pct(total - initial, initial)})",
+        f" ├ 확정  {_usd(confirmed)}  ({_pct(confirmed - initial, initial)})",
     ]
-    lines.append(f"  · 팔 실현 {_signed(change.arm_realized)}")
-    lines.append(
-        f"  · 추세추종 정산 {_signed(change.engine_c_net)} (가격 {_signed(change.engine_c_settled)}"
-        f" · 펀딩 {_signed(change.engine_c_funding)} · 비용 {_signed(change.engine_c_cost)})"
-    )
-    if abs(change.residual) >= RESIDUAL_DISPLAY_EPS:
+    if not pending:
+        lines.append(" └ 미확정  없음")
+    elif len(pending) == 1:
+        _, value, when = pending[0]
+        lines.append(f" └ 미확정  {_signed(value)}  {when}")
+    else:
+        lines.append(f" └ 미확정  {_signed(sum(value for _, value, _ in pending))}")
+        lines += [f"     {name} {_signed(value)}  {when}" for name, value, when in pending]
+    return lines
+
+
+def _ledger_warnings(snapshot: WalletSnapshot) -> list[str]:
+    lines: list[str] = []
+    if snapshot.unpriced_positions:
         lines.append(
-            f"  · ⚠️ 장부로 설명 안 되는 몫 {_signed(change.residual)}"
+            f"⚠️ 지금 가격이 없는 스토캐스틱 팔 포지션 {snapshot.unpriced_positions}건"
+            " — 평가손익에서 빠짐"
+        )
+    if snapshot.legacy_rows:
+        lines.append(f"⚠️ 달러 손익이 없는 옛 장부 행 {snapshot.legacy_rows}건 — 확정에서 빠짐")
+    return lines
+
+
+def _trend_side(snapshot: WalletSnapshot) -> str:
+    """보유가 한 방향뿐이면 `롱 ` / `숏 `, 섞였거나 없으면 빈 문자열."""
+    sides = {_side(line.qty) for line in snapshot.engine_c if line.qty != 0.0}
+    return f"{sides.pop()} " if len(sides) == 1 else ""
+
+
+def _change_lines(change: WalletChange, *, now_ms: int, trend_side: str) -> list[str]:
+    """지난 정산 이후 총자산 변화(평가 포함) + 0이 아닌 내역만 — 하루 요약과 「/잔고」 공용."""
+    since = "시작" if change.since_ms is None else _when(change.since_ms, now_ms=now_ms)
+    marked = change.with_marks
+    if marked is None:
+        head = f"📈 {since} 이후  확정 {_signed(change.confirmed)} · 추세추종은 지금 가격 없음"
+    else:
+        head = f"📈 {since} 이후  {_signed(marked)} ({_pct(marked, change.before_equity)})"
+    pieces: list[tuple[str, float]] = []
+    if _shows(change.arm_realized):
+        pieces.append(("스토캐스틱 팔 청산 손익", change.arm_realized))
+    parts = [
+        f"{name} {_signed(value)}"
+        for name, value in (
+            ("가격", change.engine_c_settled),
+            ("펀딩", change.engine_c_funding),
+            ("비용", change.engine_c_cost),
+        )
+        if _shows(value)
+    ]
+    if parts:
+        pieces.append(("추세추종 정산", change.engine_c_net))
+    if _shows(change.arm_unrealized_change):
+        pieces.append(("스토캐스틱 팔 평가손익 변화", change.arm_unrealized_change))
+    unsettled = change.engine_c_unsettled
+    if unsettled is not None and _shows(unsettled):
+        kind = "평가이익" if unsettled > 0 else "평가손실"
+        pieces.append((f"추세추종 {trend_side}{kind}", unsettled))
+    odd = abs(change.residual) >= RESIDUAL_DISPLAY_EPS
+    if len(pieces) == 1 and not odd and not parts and marked is not None:
+        return [head, f" 전부 {pieces[0][0]}"]
+    lines = [head]
+    for name, value in pieces:
+        detail = f" ({' · '.join(parts)})" if name == "추세추종 정산" else ""
+        lines.append(f" · {name} {_signed(value)}{detail}")
+    if odd:
+        lines.append(
+            f" · ⚠️ 장부로 설명 안 되는 몫 {_signed(change.residual)}"
             " (평가 시각 경계의 청산 또는 지갑·장부 불일치)"
         )
-    lines.append(f"  · 팔 평가손익 변화 {_signed(change.arm_unrealized_change)} (평가 포함에만)")
-    unsettled = change.engine_c_unsettled
-    unsettled_text = "가격 없음" if unsettled is None else _signed(unsettled)
-    lines.append(f"  · 추세추종 미정산 평가손익 {unsettled_text} (평가 포함에만)")
+    if len(lines) == 1 and marked is not None:
+        lines.append(" 변화 없음")
     return lines
 
 
 def _position_lines(snapshot: WalletSnapshot, *, live_engine_c: bool) -> list[str]:
-    lines: list[str] = []
-    if snapshot.arm_positions:
-        lines.append(f"팔 열린 포지션 {len(snapshot.arm_positions)}건")
-        for p in snapshot.arm_positions:
-            side = "롱" if p.direction is OrderBlockDirection.BULLISH else "숏"
-            value = p.unrealized
-            tail = "평가가 없음" if value is None else f"평가 {_signed(value)}"
-            lines.append(
-                f"  · {_short(p.symbol)} {p.timeframe} {side} @ {_price(p.entry_price)} · {tail}"
-            )
-    else:
-        lines.append("팔 열린 포지션 없음")
-    if any(line.qty != 0.0 for line in snapshot.engine_c):
-        parts = []
-        for line in snapshot.engine_c:
-            if line.qty == 0.0:
-                parts.append(f"{_short(line.asset)} 없음")
-                continue
-            text = f"{_short(line.asset)} {_side(line.qty)} 명목 {_signed(line.notional)}"
-            if live_engine_c:
-                unsettled = line.unsettled
-                tail = "가격 없음" if unsettled is None else _signed(unsettled)
-                text += f" · 정산 후 {tail}"
-            parts.append(text)
-        lines.append("추세추종 보유: " + " / ".join(parts))
-    elif snapshot.engine_c:
-        lines.append("추세추종 보유 없음(현금)")
+    lines = ["📌 들고 있는 것"]
+    held = [line for line in snapshot.engine_c if line.qty != 0.0]
+    for line in held:
+        text = f" · {_short(line.asset)} {_side(line.qty)}  {_usd(abs(line.notional))}"
+        if live_engine_c:
+            unsettled = line.unsettled
+            text += f" → {'지금 가격 없음' if unsettled is None else _signed(unsettled)}"
+        lines.append(text)
+    if snapshot.engine_c and not held:
+        lines.append(" · 추세추종: 없음")
+    if not snapshot.arm_positions:
+        lines.append(" · 스토캐스틱 팔: 없음")
+        return lines
+    lines.append(f" · 스토캐스틱 팔: {len(snapshot.arm_positions)}건")
+    for p in snapshot.arm_positions:
+        lines += _arm_position_lines(p)
     return lines
+
+
+def _arm_position_lines(p: ArmPositionLine) -> list[str]:
+    side = "롱" if p.direction is OrderBlockDirection.BULLISH else "숏"
+    value = p.unrealized
+    tail = "지금 가격 없음" if value is None else _signed(value)
+    loss = p.stop_loss_amount
+    if p.stop_price is None or loss is None:
+        stop = "손절 없음"
+    else:
+        stop = f"손절 {_price(p.stop_price)} (닿으면 약 {_signed(-loss)})"
+    target = "익절 없음" if p.take_profit_price is None else f"익절 {_price(p.take_profit_price)}"
+    return [
+        f"   {_short(p.symbol)} {_tf(p.timeframe)} {side}  {_usd(p.notional)} → {tail}",
+        f"     진입 {_price(p.entry_price)} · {stop} · {target}",
+    ]
+
+
+def _screen(*blocks: list[str]) -> str:
+    """덩어리 사이를 한 줄씩 띄운다(빈 덩어리는 뺀다)."""
+    return "\n\n".join("\n".join(block) for block in blocks if block)
 
 
 def format_daily_wallet_summary(
     snapshot: WalletSnapshot, *, mark: EquityMark, change: WalletChange
 ) -> str:
-    """§1 하루 1회 「💰 지갑 요약」 — 엔진 C 리밸런싱 직후. 평문.
+    """하루 1회 「💰 지갑 요약」 — 추세추종 리밸런싱 직후. 「/잔고」와 같은 모양 · 평문.
 
-    총자산은 방금 남긴 장부 값(`mark.equity`)을 그대로 찍는다. 실현 잔고는 장부 행 합(대시보드와
-    같은 공식)이고, 둘이 지갑과 어긋나면 그 사실을 따로 찍는다.
+    총자산은 방금 남긴 장부 값(`mark.equity`)을 그대로 찍는다. 확정은 장부 행 합(대시보드 「지갑
+    잔고」와 같은 공식)이고, 지갑과 어긋나면 그 사실을 따로 찍는다. 추세추종은 방금 정산해 미확정이
+    없다.
     """
-    initial = snapshot.initial_equity
-    lines = [f"💰 지갑 요약 · {format_kst(mark.mark_ms)} KST"]
-    lines.append(
-        f"평가 포함 총자산 {_usd(mark.equity)} (시작 대비 {_pct(mark.equity - initial, initial)})"
-    )
-    lines.append(
-        f"실현 잔고 {_usd(snapshot.realized)} (대시보드와 같음) · 팔 평가손익"
-        f" {_signed(mark.unrealized)}"
+    pending = [("스토캐스틱 팔", mark.unrealized, _ARM_SETTLES)] if snapshot.arm_positions else []
+    top = _total_lines(
+        total=mark.equity,
+        confirmed=snapshot.realized,
+        initial=snapshot.initial_equity,
+        pending=pending,
     )
     gap = mark.realized - snapshot.realized
     if abs(gap) >= RESIDUAL_DISPLAY_EPS:
-        lines.append(f"⚠️ 지갑 자본과 장부 합이 {_signed(gap)} 어긋남")
-    if snapshot.legacy_rows:
-        lines.append(f"⚠️ 달러 손익이 없는 옛 장부 행 {snapshot.legacy_rows}건 — 실현 잔고에서 빠짐")
-    label = "시작 대비" if change.since_ms is None else f"{format_kst(change.since_ms)} 대비"
-    lines += _change_lines(change, label=label)
-    lines += _cumulative_lines(snapshot)
-    lines += _position_lines(snapshot, live_engine_c=False)
-    return "\n".join(lines)
+        top.append(f"⚠️ 지갑 자본과 장부 합이 {_signed(gap)} 어긋남")
+    return _screen(
+        [f"💰 지갑 요약 · {format_kst_short(mark.mark_ms)}"],
+        top + _ledger_warnings(snapshot),
+        _cumulative_lines(snapshot),
+        _change_lines(change, now_ms=mark.mark_ms, trend_side=_trend_side(snapshot)),
+        _position_lines(snapshot, live_engine_c=False),
+    )
 
 
-def format_balance_reply(
-    snapshot: WalletSnapshot, *, change: WalletChange | None, last_mark: EquityMark | None
-) -> str:
-    """§2 「/잔고」 답 — 그 시각 기준. 평문.
+def format_balance_reply(snapshot: WalletSnapshot, *, change: WalletChange | None) -> str:
+    """「/잔고」 답 — 그 시각 기준 · 평문(WAN-467 §3 화면).
 
-    「정산 기준 자본」은 장부 값(실현 잔고 + 팔 평가손익)이다. 엔진 C의 정산 이후 움직임은 장부에
-    없으므로 「참고」 라벨로 따로 찍고, 더한 「지금 평가 총액」도 참고값이라고 밝힌다.
+    총자산 = 확정(실현 잔고) + 미확정(팔 평가손익 + 추세추종 정산 이후 평가손익). 추세추종 몫은
+    장부에 없는 값이라 다음 정산(매일 09:00) 때 확정된다. 가격이 없으면 지어내지 않고 뺀 뒤 밝힌다.
     """
-    initial = snapshot.initial_equity
-    lines = [f"💰 지갑 현황 · {format_kst(snapshot.at_ms)} KST"]
-    lines.append(
-        f"정산 기준 자본 {_usd(snapshot.equity)} (시작 대비"
-        f" {_pct(snapshot.equity - initial, initial)})"
-    )
-    lines.append(
-        f"  = 실현 잔고 {_usd(snapshot.realized)} (대시보드와 같음) + 팔 평가손익"
-        f" {_signed(snapshot.arm_unrealized)}"
-    )
-    if snapshot.unpriced_positions:
-        lines.append(
-            f"  ⚠️ 평가가가 없는 팔 포지션 {snapshot.unpriced_positions}건 — 평가손익에서 빠짐"
-        )
+    now = snapshot.at_ms
     unsettled = snapshot.engine_c_unsettled
+    pending: list[tuple[str, float, str]] = []
+    if unsettled is not None and any(line.qty != 0.0 for line in snapshot.engine_c):
+        settle_ms = (now // DAY_MS + 1) * DAY_MS  # 다음 00:00 UTC = 09:00 KST.
+        when = f"{_when(settle_ms, now_ms=now)} 정산 때 확정"
+        pending.append(("추세추종", unsettled, when))
+    if snapshot.arm_positions:
+        pending.append(("스토캐스틱 팔", snapshot.arm_unrealized, _ARM_SETTLES))
+    top = _total_lines(
+        total=snapshot.equity + (unsettled or 0.0),
+        confirmed=snapshot.realized,
+        initial=snapshot.initial_equity,
+        pending=pending,
+    )
     if unsettled is None:
-        lines.append("추세추종 정산 이후 평가손익(참고): 가격 없음")
-    else:
-        lines.append(f"추세추종 정산 이후 평가손익(참고) {_signed(unsettled)}")
-        total = snapshot.equity + unsettled
-        lines.append(
-            f"지금 평가 총액(참고) {_usd(total)} (시작 대비 {_pct(total - initial, initial)})"
-        )
-    if snapshot.legacy_rows:
-        lines.append(f"⚠️ 달러 손익이 없는 옛 장부 행 {snapshot.legacy_rows}건 — 실현 잔고에서 빠짐")
-    if change is not None and last_mark is not None:
-        lines += _change_lines(change, label=f"마지막 정산({format_kst(last_mark.mark_ms)}) 이후")
-    lines += _cumulative_lines(snapshot)
-    lines += _position_lines(snapshot, live_engine_c=True)
-    return "\n".join(lines)
+        top.append("⚠️ 추세추종은 지금 가격이 없어 총자산에 평가손익이 빠짐")
+    return _screen(
+        [f"💰 지갑 · {format_kst_short(now)}"],
+        top + _ledger_warnings(snapshot),
+        _cumulative_lines(snapshot),
+        []
+        if change is None
+        else _change_lines(change, now_ms=now, trend_side=_trend_side(snapshot)),
+        _position_lines(snapshot, live_engine_c=True),
+    )
 
 
 # -- 진입점 --------------------------------------------------------------------
@@ -663,4 +792,4 @@ def build_balance_reply(
             initial_equity=initial_equity,
             engine_c_unsettled=snapshot.engine_c_unsettled,
         )
-    return format_balance_reply(snapshot, change=change, last_mark=last_mark)
+    return format_balance_reply(snapshot, change=change)

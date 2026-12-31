@@ -36,6 +36,7 @@ __all__ = [
     "KST_LABEL",
     "MISSING_TIME",
     "format_kst",
+    "format_kst_short",
     "format_kst_zoned",
     "format_utc",
     "kst_day_bounds",
@@ -57,6 +58,7 @@ MISSING_TIME = "—"
 
 _FMT_MINUTES = "%Y-%m-%d %H:%M"
 _FMT_SECONDS = "%Y-%m-%d %H:%M:%S"
+_FMT_SHORT = "%m/%d %H:%M"
 
 
 def format_kst(ms: int | None, *, seconds: bool = False, missing: str = MISSING_TIME) -> str:
@@ -70,6 +72,11 @@ def format_kst(ms: int | None, *, seconds: bool = False, missing: str = MISSING_
     return datetime.fromtimestamp(ms / 1000, tz=KST).strftime(
         _FMT_SECONDS if seconds else _FMT_MINUTES
     )
+
+
+def format_kst_short(ms: int) -> str:
+    """epoch ms → `MM/DD HH:MM`(KST). 폰으로 읽는 짧은 화면(「/잔고」, WAN-467) 전용."""
+    return datetime.fromtimestamp(ms / 1000, tz=KST).strftime(_FMT_SHORT)
 
 
 def format_kst_zoned(ms: int | None, *, seconds: bool = False, missing: str = MISSING_TIME) -> str:
