@@ -60,6 +60,21 @@ def test_zone_slid_out_of_the_window_is_carried(monkeypatch: pytest.MonkeyPatch)
     assert watch.carried and watch.checked_through == 30 * _H
 
 
+def test_zone_deep_inside_the_window_is_carried_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """존 시작이 창 안쪽 깊이 있어도 탐지에서 빠지면 이어 든다(WAN-481).
+
+    존을 만든 스윙이 존 시작보다 한참 앞이면 스윙만 먼저 창 밖으로 나간다 — 그때 존 시작은 창 시작
+    +50봉보다 안쪽일 수 있다. 예전 규칙(+50봉 안만)은 그 존을 영영 잊었다.
+    """
+    deep = ZONE.model_copy(update={"start_time": 73 * _H, "confirmed_time": 75 * _H})
+    _install_stub_detector(monkeypatch, [deep])
+    engine = ZoneLimitLiveEngine(params=_params())
+    engine.on_htf_bars(_SYMBOL, _TF, _bars(0, 100))
+    _install_stub_detector(monkeypatch, [])
+    engine.on_htf_bars(_SYMBOL, _TF, _bars(1, 100))
+    assert _zones(engine).keys() == {("bull", 73 * _H, 75 * _H)}
+
+
 def test_carried_zone_breaks_like_the_detector(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = _engine(monkeypatch)
     engine.on_htf_bars(_SYMBOL, _TF, _bars(1, 30))

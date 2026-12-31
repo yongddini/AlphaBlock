@@ -92,10 +92,6 @@ __all__ = [
 #: (symbol, timeframe) 시리즈 키.
 SeriesKey = tuple[str, str]
 
-#: 오래된 존 기억(WAN-451): 시작이 창 앞쪽 이만큼 안이면 탐지에서 빠져도 이어 든다(스윙 맥락이
-#: 잘려 탐지가 달라지는 창 시작 근처 — WAN-343 실측 +5~25봉).
-_CARRY_MARGIN_BARS = 50
-
 #: 존의 안정적 식별자. 탐지기를 창마다 다시 돌리므로 `OrderBlock` 인스턴스 동일성이나
 #: 아카이브 인덱스로는 "같은 존"을 추적할 수 없다(창이 미끄러지면 인덱스가 밀린다).
 #: (방향, start_time, confirmed_time)은 존 내용이 진화해도(탭·무효화 기록 추가) 불변이다.
@@ -445,15 +441,17 @@ class ZoneLimitLiveEngine:
         탐지 창(`live_signal_lookback_bars`)이 미끄러져 존의 시작이 창 밖으로 나가면 탐지기는
         그 존을 다시 못 만든다 — 정본(전 이력 탐지)은 몇 년 된 존에도 들어간다(팔 후보의 약
         7%가 1500봉보다 오래된 존). 이어 들 존: 직전 대장에 있었고 · 이번 탐지 결과(아카이브 —
-        무효화된 존도 든다)에는 없고 · 시작이 창 앞쪽(`_CARRY_MARGIN_BARS` 안)이다. 창 시작
-        근처의 존은 스윙 맥락이 잘려 탐지가 달라질 수 있어 여유를 둔다(WAN-343: 창 시작
-        +5~25봉). 그 존들은 새 확정 봉마다 `strategy.order_blocks._invalidate`와 같은 규칙으로
-        갱신한다 — 무효화(강세: 저가가 바닥 아래 · `zone_invalidation="close"`면 시·종가 중 낮은
-        값)면 버리고, 바깥→안이면 탭을 단다.
+        무효화된 존도 든다)에는 없는 존 **전부**다. 그 존들은 새 확정 봉마다
+        `strategy.order_blocks._invalidate`와 같은 규칙으로 갱신한다 — 무효화(강세: 저가가 바닥
+        아래 · `zone_invalidation="close"`면 시·종가 중 낮은 값)면 버리고, 바깥→안이면 탭을 단다.
+
+        🚨 **시작 시각이 창 앞쪽 몇 봉 안인지는 묻지 않는다(WAN-481)** — 예전에는 창 시작 +50봉
+        안의 존만 이어 들었다. 그런데 존을 만든 스윙은 존 시작보다 얼마든지 앞일 수 있어, 스윙이
+        먼저 창 밖으로 나가면 시작이 아직 +50봉보다 안쪽인 존도 탐지에서 빠진다. 그때 안 이어 들면
+        다음 봉에는 직전 대장에도 없어 **영영** 잊는다(재시작과 무관하다).
         """
         if not state.zones or not times:
             return
-        margin = _CARRY_MARGIN_BARS * state.htf_ms
         use_wick = (self._ob_params or OrderBlockParams()).zone_invalidation == "wick"
         opens = df["open"].astype(float).to_numpy()
         highs = df["high"].astype(float).to_numpy()
@@ -463,7 +461,7 @@ class ZoneLimitLiveEngine:
             if zid in fresh or zid in detected:
                 continue
             ob = watch.ob
-            if ob.start_time >= times[0] + margin or watch.checked_through is None:
+            if watch.checked_through is None:
                 continue
             if watch.checked_through < times[0] - state.htf_ms:
                 _logger.warning(

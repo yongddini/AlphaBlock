@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from backtest import wan436_stoch_crowd_rules as w
+from backtest.wan169_leverage_book import CellPayload
 from data.storage import OhlcvStore
 from data.universe import rebalance_at
 from data.universe_pool import RotationSnapshot, UniverseStore
@@ -100,13 +101,117 @@ def test_render_names_the_cause() -> None:
         assert cause in text and "어긋남 있음 ❌" in text and not rep.ok
 
 
-def test_db_workdir_points_relative_path_and_restores(tmp_path: Path) -> None:
+def test_db_workdir_copies_only_the_candles_it_needs_and_restores(tmp_path: Path) -> None:
     db = tmp_path / "real.db"
-    db.write_bytes(b"x")
+    OhlcvStore(db).close()
+    conn = sqlite3.connect(db)
+    btc = "BTC/USDT:USDT"
+    rows = [
+        ("A", "1d", MON - 900 * DAY),  # 상위TF는 전 이력
+        ("A", "1m", MON - 30 * DAY),  # 기간 한참 전 1분봉은 안 쓴다
+        ("A", "1m", MON),
+        ("A", "1m", MON + 2 * DAY),  # 기간 끝 뒤
+        (btc, "1m", MON - DAY),  # 목록에 없어도 BTC는 몰림·폭락 판정에 쓴다
+        ("B", "1m", MON),  # 목록 밖
+    ]
+    with conn:
+        conn.executemany(
+            "INSERT INTO ohlcv (symbol, timeframe, open_time, open, high, low, close, volume,"
+            " closed) VALUES (?, ?, ?, 1, 1, 1, 1, 1, 1)",
+            rows,
+        )
+    conn.close()
     before = Path.cwd()
-    with lp.db_workdir(db):
-        assert Path("data/ohlcv.db").resolve() == db.resolve()
+    with lp.db_workdir(db, ["A"], MON, MON + DAY):
+        got = (
+            sqlite3.connect("data/ohlcv.db")
+            .execute("SELECT symbol, timeframe, open_time FROM ohlcv")
+            .fetchall()
+        )
+    assert sorted(got) == sorted([rows[0], rows[2], rows[4]])
     assert Path.cwd() == before
+
+
+# ------------------------------------------------------------------ 비교 범위(WAN-481)
+
+
+def _spy_run_cells(monkeypatch: pytest.MonkeyPatch) -> list[tuple[tuple[str, ...], str, str]]:
+    calls: list[tuple[tuple[str, ...], str, str]] = []
+    segments = ("full", "is", "oos")
+
+    def fake(symbols, timeframes, *, start, end, jobs, **kw):  # type: ignore[no-untyped-def]
+        calls.append((tuple(timeframes), start, end))
+        return [
+            CellPayload(s, tf, 0, dict.fromkeys(segments, ()), dict.fromkeys(segments, ()), ())
+            for s in symbols
+            for tf in timeframes
+        ]
+
+    monkeypatch.setattr(g, "run_cells", fake)
+    return calls
+
+
+def test_canon_covers_the_last_day_and_the_runner_first_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """끝이 자정이 아니면 그날까지, 시작은 TF마다 러너의 첫 창과 같다.
+
+    옛 도구는 끝을 자정으로 잘라 마지막 날 신호 8건을, 1d도 2년만 봐서 BTC·DOGE 1d 신호를
+    「장부만」으로 찍었다(2026-12-31 대조).
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    db = _ledger_db(tmp_path)
+    db.rename(tmp_path / "data" / "ohlcv.db")
+    calls = _spy_run_cells(monkeypatch)
+    g.canon(["BTC/USDT:USDT"], MON, MON + DAY + 13 * H, 1, lookback_bars=1500)
+    start = {tf: s for tfs, s, _e in calls for tf in tfs}
+    assert {e for _t, _s, e in calls} == {g._day(MON + 2 * DAY)}
+    assert start["15m"] == start["8h"] == g._day(MON - 730 * DAY)
+    assert start["12h"] == g._day(MON - 750 * DAY)
+    assert start["1d"] == g._day(MON - 1500 * DAY)
+    assert start["1w"] == g._day(MON - 1500 * 7 * DAY)
+    # 관문(자정에 끝나고 시작을 안 맞춤)은 예전과 같은 날짜를 준다.
+    calls.clear()
+    g.canon(["BTC/USDT:USDT"], MON, MON + DAY, 1)
+    assert [(s, e) for _t, s, e in calls] == [(g._day(MON - 730 * DAY), g._day(MON + DAY))]
+
+
+def test_first_window_matches_the_runner() -> None:
+    from backtest.sweep import timeframe_to_ms
+    from data.universe import ARM_TIMEFRAMES
+    from live.zone_limit_runner import ZoneLimitPaperRunner
+
+    runner = ZoneLimitPaperRunner.__new__(ZoneLimitPaperRunner)
+    runner._bootstrap_days, runner._lookback_bars, runner._last_htf = g.MEMORY_DAYS, 1500, {}
+    for tf in ARM_TIMEFRAMES:
+        bars = runner._window_bars("X", tf)
+        assert MON - g.first_window_start(MON, tf, 1500) == bars * timeframe_to_ms(tf)
+
+
+def test_fills_tapped_in_a_bar_still_open_at_the_end_are_left_out(tmp_path: Path) -> None:
+    """정본은 닫힌 상위TF 봉에서만 탭을 찾는다 — 끝에 걸친 봉의 체결은 양쪽에서 뺀다."""
+    assert g.tap_bar_close(MON + 5 * H, "4h") == MON + 8 * H
+    assert g.tap_bar_close(MON + 5 * H, "1w") == MON + 7 * DAY  # 1w 봉은 월요일에 시작한다
+    db = _ledger_db(tmp_path)
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute(
+            "INSERT INTO live_limit_orders (session_id, symbol, timeframe, direction, placed_ms,"
+            " status, fill_ms) VALUES (1, 'A', '1h', 'bull', ?, 'filled', ?)",
+            (MON + H - 60_000, MON + H),
+        )
+    conn.close()
+    closed = lp.read_ledger(db, since=None, until=MON + H + 60_000)
+    assert len(closed.signals) == 1 and not closed.unclosed
+    conn = sqlite3.connect(db)
+    with conn:
+        conn.execute("UPDATE live_limit_orders SET placed_ms = ?", (MON + H,))
+    conn.close()
+    led = lp.read_ledger(db, since=None, until=MON + H + 60_000)
+    assert led.signals == set() and led.unclosed == {("A", "1h", MON + H)}
+    rep = lp.Report(led, {MON: frozenset({"A"})})
+    assert "아직 안 닫힌 상위TF 봉에서 탭된 체결 1건" in lp.render(rep)
 
 
 # ------------------------------------------------------------------ 끝에서 끝(실데이터)
